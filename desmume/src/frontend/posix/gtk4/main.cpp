@@ -1782,6 +1782,30 @@ ApplyViewSettings(void)
 	desmume_display_set_secondary_filter(display, pConfig->view_cairoFilter.get());
 }
 
+static void
+SetDefaultWindowSize(void)
+{
+	if ((pWindow == NULL) || (pDisplayArea == NULL))
+	{
+		return;
+	}
+
+	int minimum_width;
+	int natural_width;
+	int minimum_height;
+	int natural_height;
+	gtk_widget_measure(pDisplayArea, GTK_ORIENTATION_HORIZONTAL, -1,
+	                   &minimum_width, &natural_width, NULL, NULL);
+	gtk_widget_measure(pDisplayArea, GTK_ORIENTATION_VERTICAL, -1,
+	                   &minimum_height, &natural_height, NULL, NULL);
+	(void)minimum_width;
+	(void)minimum_height;
+
+	/* Size the initial window to 2x the current layout's native dimensions. */
+	gtk_window_set_default_size(GTK_WINDOW(pWindow),
+	                            natural_width * 2, natural_height * 2);
+}
+
 /* Each view action updates the widget through ApplyViewSettings() and the
  * matching GAction state so the radio/toggle menu items stay in sync. */
 static void
@@ -2413,7 +2437,6 @@ static void BuildWindow(GtkApplication *app)
 {
 	pWindow = gtk_application_window_new(app);
 	gtk_window_set_title(GTK_WINDOW(pWindow), "DeSmuME");
-	gtk_window_set_default_size(GTK_WINDOW(pWindow), 1024, 768);
 	gtk_application_window_set_show_menubar(GTK_APPLICATION_WINDOW(pWindow), FALSE);
 	g_signal_connect(pWindow, "close-request",
 	                 G_CALLBACK(OnWindowCloseRequest), NULL);
@@ -2586,6 +2609,7 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 		SetActionStringState("interpolation", SecondaryFilterKey(secondary));
 
 		ApplyViewSettings();
+		SetDefaultWindowSize();
 	}
 
 	/* Restore the persisted "Disable cheats" debugging switch and mirror it
