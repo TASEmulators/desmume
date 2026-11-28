@@ -17,6 +17,7 @@
 #include "emulation.h"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -158,6 +159,10 @@ static gboolean sStateExists[NB_STATES] = { FALSE };
 
 static DesmumeFrameSink sFrameSink = NULL;
 static gpointer sFrameSinkData = NULL;
+
+/* Optional display hook: how large one screen is drawn, in device pixels. */
+static DesmumeScreenSizeFunc sScreenSizeFunc = NULL;
+static gpointer sScreenSizeData = NULL;
 
 /* Audio settings mirrored from the GTK config (Audio/Enabled, Volume, ...).
  * Defaults match config_opts.h; the values are applied in desmume_emu_init()
@@ -2558,6 +2563,13 @@ desmume_emu_set_frame_sink(DesmumeFrameSink sink, gpointer user_data)
 	sFrameSinkData = user_data;
 }
 
+void
+desmume_emu_set_screen_size_func(DesmumeScreenSizeFunc fn, gpointer user_data)
+{
+	sScreenSizeFunc = fn;
+	sScreenSizeData = user_data;
+}
+
 /* ------------------------------------------------------------------- frame */
 
 /* One core frame.  NDS_SkipNextFrame() is set before input/exec, matching
@@ -2659,6 +2671,39 @@ run_cpu_filter(const NDSDisplayInfo &info, size_t width, size_t height,
 	return frame;
 }
 
+/* Ceiling for the filtered frame.  Its pixels travel back to the CPU every
+ * tick, so a 4K full-screen window would move ~66 MB per frame while the
+ * extra detail is invisible on top of a 256x192 source; the size is scaled
+ * down proportionally (keeping the aspect) when it would go over. */
+#define GPU_FILTER_MAX_FRAME_PIXELS (3840.0 * 2160.0)
+
+/* `height` is one screen: the frame holds two of them. */
+static void
+clamp_gpu_target_size(int *width, int *height)
+{
+	if ((*width < 1) || (*height < 1))
+	{
+		*width = 1;
+		*height = 1;
+		return;
+	}
+
+	const double pixels = (double)*width * (double)(*height * 2);
+
+	if (pixels <= GPU_FILTER_MAX_FRAME_PIXELS)
+	{
+		return;
+	}
+
+	const double factor = sqrt(GPU_FILTER_MAX_FRAME_PIXELS / pixels);
+
+	*width = (int)((double)*width * factor + 0.5);
+	*height = (int)((double)*height * factor + 0.5);
+
+	if (*width < 1) { *width = 1; }
+	if (*height < 1) { *height = 1; }
+}
+
 /* Convert the GPU's composite frame to BGRA8888 and hand it to the display.
  *
  * Performance note: without a CPU filter this writes the color conversion
@@ -2725,9 +2770,38 @@ present_current_frame(void)
 	if (sGpuFilterReady && sGpuFilterPresent != NULL)
 	{
 		const int screen_h = out_height / 2;
-		const int dst_w = (int)(out_width * sGpuFilterScale + 0.5f);
-		const int dst_h = (int)(out_height * sGpuFilterScale + 0.5f);
-		const int dst_screen_h = dst_h / 2;
+
+		/* Aim the chain at the size the screens are actually drawn at, which
+		 * is what GTK3's presenter gets as its destination rectangles.  At
+		 * 1x the chain would see 256x192 in and out: xBRZ blends a single
+		 * neighbour instead of resolving corners, and Bicubic/Lanczos are
+		 * the identity, so the filter looked far weaker than in GTK3.  The
+		 * configured GPU scale factor stays a floor, so asking for extra
+		 * supersampling still works. */
+		int target_w = 0;
+		int target_h = 0;
+		const gboolean have_display_size =
+			(sScreenSizeFunc != NULL) &&
+			sScreenSizeFunc(&target_w, &target_h, sScreenSizeData) &&
+			(target_w > 0) && (target_h > 0);
+
+		const int floor_w = (int)((float)out_width * sGpuFilterScale + 0.5f);
+		const int floor_h = (int)((float)screen_h * sGpuFilterScale + 0.5f);
+
+		if (!have_display_size || (target_w < floor_w))
+		{
+			target_w = floor_w;
+		}
+		if (!have_display_size || (target_h < floor_h))
+		{
+			target_h = floor_h;
+		}
+
+		clamp_gpu_target_size(&target_w, &target_h);
+
+		const int dst_w = target_w;
+		const int dst_h = target_h * 2;
+		const int dst_screen_h = target_h;
 
 		if ((screen_h > 0) && (dst_w > 0) && (dst_screen_h > 0))
 		{

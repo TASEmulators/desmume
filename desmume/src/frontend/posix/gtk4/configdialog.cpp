@@ -1509,6 +1509,10 @@ BuildGraphicTab(ConfigDialog *d)
 	gtk_spin_button_set_digits(GTK_SPIN_BUTTON(d->gpuScaleSpin), 1);
 	gtk_widget_set_halign(d->gpuScaleSpin, GTK_ALIGN_START);
 	gtk_grid_attach(GTK_GRID(grid), d->gpuScaleSpin, 1, 1, 1, 1);
+	gtk_widget_set_tooltip_text(d->gpuScaleSpin,
+		"Lowest upscale factor for the GPU filter. The filter renders at least "
+		"at the size the screens are drawn at on this display; a higher value "
+		"only asks for supersampling on top of that.");
 
 	d->deposterize = gtk_check_button_new_with_label("Deposterize textures");
 	gtk_grid_attach(GTK_GRID(grid), d->deposterize, 0, 2, 2, 1);

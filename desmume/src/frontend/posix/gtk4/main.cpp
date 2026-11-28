@@ -379,6 +379,7 @@ StopEmulation(void)
 	sShuttingDown = TRUE;
 	desmume_emu_set_running(FALSE);
 	desmume_emu_set_frame_sink(NULL, NULL);
+	desmume_emu_set_screen_size_func(NULL, NULL);
 	desmume_tools_close_all();
 
 	if (sFrameTickSource != 0)
@@ -433,6 +434,40 @@ PushFrameToDisplay(GBytes *frame, int width, int height, gpointer user_data)
 		return;
 	}
 	desmume_display_push_frame(DESMUME_DISPLAY(display), frame, width, height);
+}
+
+/* Report the on-screen size of one screen so the WebGPU filter chain can aim
+ * at it.  Goes through the same weak pointer as the frame sink: once the
+ * window is gone the slot is NULL and the bridge falls back to its configured
+ * scale for the single frame a late tick might still ask about. */
+static gboolean
+DisplayScreenSize(int *width, int *height, gpointer user_data)
+{
+	GtkWidget **slot = (GtkWidget **)user_data;
+
+	if ((slot == NULL) || (*slot == NULL))
+	{
+		return FALSE;
+	}
+
+	return desmume_display_get_target_size(DESMUME_DISPLAY(*slot),
+	                                       width, height);
+}
+
+/* Keep the widget's sampling in step with the GPU filter: while one runs the
+ * frame is sampled linearly, because nearest-neighbour puts back the hard
+ * edges the filter just smoothed.  Called from every path that can change
+ * the filter (View menu, settings dialog, startup restore). */
+static void
+SyncGpuFilterState(void)
+{
+	if (pDisplayArea == NULL)
+	{
+		return;
+	}
+
+	desmume_display_set_gpu_filter_active(DESMUME_DISPLAY(pDisplayArea),
+	                                      desmume_emu_gpu_filter_active());
 }
 
 /* Closing the last window must also tear the emulator down.  GtkApplication's
@@ -1898,6 +1933,10 @@ static void ActionGpuFilter(GSimpleAction *action, GVariant *parameter, gpointer
 	char state[16];
 	g_snprintf(state, sizeof(state), "%d", filter);
 	SetActionStringState("gpufilter", state);
+
+	/* A running filter smooths the frame, so the widget has to stop sampling
+	 * it nearest-neighbour. */
+	SyncGpuFilterState();
 }
 
 /* CPU video filter radio action (View > Video Filter).  The string target is a
@@ -2171,6 +2210,10 @@ static void OnConfigApplied(gpointer user_data)
 	g_snprintf(filter_state, sizeof(filter_state), "%d",
 	           (pConfig != NULL) ? pConfig->gpuFilter.get() : 0);
 	SetActionStringState("gpufilter", filter_state);
+
+	/* The dialog is the other way to switch the GPU filter on or off, and it
+	 * also changes how the frame wants to be sampled. */
+	SyncGpuFilterState();
 
 	/* Same for the CPU video filter, which the Graphics page can change. */
 	char cpu_filter_state[16];
@@ -2575,6 +2618,10 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 		char filter_state[16];
 		g_snprintf(filter_state, sizeof(filter_state), "%d", filter);
 		SetActionStringState("gpufilter", filter_state);
+
+		/* The filter may have been restored from the config: tell the widget
+		 * to sample linearly before the first frame arrives. */
+		SyncGpuFilterState();
 	}
 
 	/* CPU video filter.  The filter object is built on the first presented
@@ -2636,6 +2683,7 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 	 * BuildWindow, so a late frame after close sees NULL instead of a stale
 	 * GObject. */
 	desmume_emu_set_frame_sink(PushFrameToDisplay, &pDisplayArea);
+	desmume_emu_set_screen_size_func(DisplayScreenSize, &pDisplayArea);
 	sFrameTickSource = g_timeout_add(1000 / 60, OnFrameTick, NULL);
 
 	if (sInitialRom != NULL)

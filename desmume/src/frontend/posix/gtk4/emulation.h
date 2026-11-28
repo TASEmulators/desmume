@@ -99,6 +99,17 @@ gboolean desmume_emu_get_layer_enabled(int layer);
 
 void desmume_emu_set_frame_sink(DesmumeFrameSink sink, gpointer user_data);
 
+/* Ask the display how large one screen is drawn, in device pixels.  The GPU
+ * filter chain aims at that size, which is what GTK3 effectively does (it
+ * passes the drawing area's device-pixel rectangles to the presenter), so
+ * the filters run at the resolution they are seen at instead of upscaling a
+ * 256x192 result.  Returning FALSE, or leaving the provider unset, falls
+ * back to the configured "GPU scale factor". */
+typedef gboolean (*DesmumeScreenSizeFunc)(int *width, int *height,
+                                          gpointer user_data);
+void desmume_emu_set_screen_size_func(DesmumeScreenSizeFunc fn,
+                                      gpointer user_data);
+
 /* Run one frame and push it to the frame sink.  Safe to call with no ROM. */
 void desmume_emu_step(void);
 
@@ -157,11 +168,15 @@ gboolean desmume_emu_get_cheats_disabled(void);
 
 /* Configure the optional GPU upscaler filter that runs between the core frame
  * and the display.  `upscaler` is a WGPUPresentUpscaler value (0 = off);
- * `scale` is the linear upscale factor applied to the two screens (>= 1).
- * Both are mirrored here as plain ints/floats so the GTK layer never needs the
- * WebGPU headers. Calling with upscaler 0 disables the path entirely and
- * releases the WebGPU device. Returns TRUE when the filter was accepted; a
- * build without WebGPU simply returns FALSE and the plain frame path is used. */
+ * `scale` is the smallest linear upscale factor applied to the two screens
+ * (>= 1).  The chain normally targets the size the screens are drawn at (see
+ * desmume_emu_set_screen_size_func()), and `scale` only raises that target
+ * when it asks for more, i.e. it is a lower bound used for supersampling.
+ * Both values are mirrored here as plain ints/floats so the GTK layer never
+ * needs the WebGPU headers. Calling with upscaler 0 disables the path
+ * entirely and releases the WebGPU device. Returns TRUE when the filter was
+ * accepted; a build without WebGPU simply returns FALSE and the plain frame
+ * path is used. */
 gboolean desmume_emu_set_gpu_filter(int upscaler, float scale);
 
 /* Current GPU filter settings (0 / 1.0 when the path is off). */

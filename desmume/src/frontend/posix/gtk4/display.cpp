@@ -149,6 +149,11 @@ struct _DesmumeDisplay
 	int secondary_filter;
 	GskScalingFilter scaled_filter;
 
+	/* A WebGPU GPU filter is producing the frames: sample them linearly no
+	 * matter what the Secondary Video Filter asks for.  Nearest-neighbour
+	 * on top of a filtered frame puts the hard edges back. */
+	gboolean gpu_filter_active;
+
 	gboolean stylus_active;
 	/* Primary button is held down over the touch screen.  Motion only feeds
 	 * the stylus position while this is set, matching GTK3's `click` latch. */
@@ -472,15 +477,19 @@ desmume_display_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 	gtk_snapshot_rotate(snapshot, (float)g.rotation);
 
 	double x, y, w, h;
+	const GskScalingFilter screen_filter = self->gpu_filter_active
+	                                     ? GSK_SCALING_FILTER_LINEAR
+	                                     : self->scaled_filter;
+
 	if (screen_rect(self, &g, FALSE, &x, &y, &w, &h))
 	{
 		scale_rect(&g, &x, &y, &w, &h);
-		append_screen(snapshot, self->tex_top, x, y, w, h, self->scaled_filter);
+		append_screen(snapshot, self->tex_top, x, y, w, h, screen_filter);
 	}
 	if (screen_rect(self, &g, TRUE, &x, &y, &w, &h))
 	{
 		scale_rect(&g, &x, &y, &w, &h);
-		append_screen(snapshot, self->tex_bottom, x, y, w, h, self->scaled_filter);
+		append_screen(snapshot, self->tex_bottom, x, y, w, h, screen_filter);
 	}
 
 	/* gtk/main.cpp:3219 draws the gap last, in the same unrotated space. */
@@ -666,6 +675,83 @@ desmume_display_set_secondary_filter(DesmumeDisplay *self, int cairo_filter)
 	self->scaled_filter = scaling_filter_for_cairo(cairo_filter);
 
 	gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void
+desmume_display_set_gpu_filter_active(DesmumeDisplay *self, gboolean active)
+{
+	g_return_if_fail(DESMUME_IS_DISPLAY(self));
+
+	active = (active != FALSE);
+
+	if (self->gpu_filter_active == active)
+	{
+		return;
+	}
+
+	self->gpu_filter_active = active;
+	gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+/* The size one screen is drawn at, in device pixels.  This is the number the
+ * WebGPU filter chain has to aim at: GTK3 hands its presenter the drawing
+ * area's own device-pixel rectangles, so its chain runs at the on-screen
+ * resolution and its output goes out 1:1.  Here the frame is sampled by GSK,
+ * so a chain that stops at the frame size only upscales a 256x192 result --
+ * at which point the filters have nothing to work with. */
+gboolean
+desmume_display_get_target_size(DesmumeDisplay *self, int *width, int *height)
+{
+	g_return_val_if_fail(DESMUME_IS_DISPLAY(self), FALSE);
+	g_return_val_if_fail(width != NULL && height != NULL, FALSE);
+
+	GtkWidget *widget = GTK_WIDGET(self);
+	const int widget_w = gtk_widget_get_width(widget);
+	const int widget_h = gtk_widget_get_height(widget);
+
+	if ((self->tex_top == NULL) || (widget_w <= 0) || (widget_h <= 0))
+	{
+		return FALSE;
+	}
+
+	Geometry g;
+	compute_geometry(self, widget_w, widget_h, &g);
+
+	/* Widget sizes are logical pixels; the frame lands on the surface, whose
+	 * buffers are device pixels. */
+	const int scale_factor = gtk_widget_get_scale_factor(widget);
+	const double device_scale = (scale_factor > 0) ? (double)scale_factor : 1.0;
+
+	double best_w = 0.0;
+	double best_h = 0.0;
+
+	for (int i = 0; i < 2; i++)
+	{
+		double x, y, w, h;
+
+		if (!screen_rect(self, &g, (i == 1) ? TRUE : FALSE, &x, &y, &w, &h))
+		{
+			continue;
+		}
+
+		/* Both screens share one frame buffer, so the bigger of the two is
+		 * what the buffer has to hold; GSK scales the other back down. */
+		w *= g.scale * device_scale;
+		h *= g.scale * device_scale;
+
+		if (w > best_w) { best_w = w; }
+		if (h > best_h) { best_h = h; }
+	}
+
+	if ((best_w < 1.0) || (best_h < 1.0))
+	{
+		return FALSE;
+	}
+
+	*width = (int)(best_w + 0.5);
+	*height = (int)(best_h + 0.5);
+
+	return TRUE;
 }
 
 /* ----------------------------------------------------------------- mapping */
@@ -947,6 +1033,7 @@ desmume_display_init(DesmumeDisplay *self)
 	/* GTK3 defaults to CAIRO_FILTER_NEAREST (config default is 3 as well). */
 	self->secondary_filter = CAIRO_FILTER_NEAREST;
 	self->scaled_filter = scaling_filter_for_cairo(self->secondary_filter);
+	self->gpu_filter_active = FALSE;
 
 	gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
 	gtk_widget_add_css_class(GTK_WIDGET(self), "desmume-display");

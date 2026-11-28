@@ -57,6 +57,28 @@ void desmume_display_set_swap(DesmumeDisplay *display, gboolean swap);
  * The default is NEAREST, matching GTK3. */
 void desmume_display_set_secondary_filter(DesmumeDisplay *display, int filter);
 
+/* The size, in device pixels, that one screen currently occupies on the
+ * glass: the framebuffer size multiplied by the widget's zoom and the
+ * display's scale factor.  The WebGPU filter chain aims at this size, so
+ * what it produces lands on screen at (nearly) 1:1 instead of being
+ * upscaled by GSK afterwards -- which is what made the GPU filters look so
+ * much weaker here than in GTK3, where the presenter is handed the same
+ * number as its destination rectangles.
+ *
+ * Both screens travel in one frame buffer, so hybrid layouts report the
+ * larger of the two and the small screen is scaled back down by GSK.
+ * FALSE means nothing is laid out yet (no frame, or an unmapped widget);
+ * the caller then keeps its own default. */
+gboolean desmume_display_get_target_size(DesmumeDisplay *display,
+                                         int *width, int *height);
+
+/* Set while a WebGPU GPU filter is producing the frames.  The widget then
+ * samples the frame linearly whatever "Secondary Video Filter" says:
+ * nearest-neighbour would re-harden the edges the filter just smoothed,
+ * which costs most of the visible effect at small frame sizes. */
+void desmume_display_set_gpu_filter_active(DesmumeDisplay *display,
+                                           gboolean active);
+
 /* Override the big-screen scale of the hybrid layouts.  Values <= 0 (the
  * default) let the widget compute it exactly like GTK3: 2 + gap/h for
  * hybrid-equal, and the window-aspect-driven ratio for hybrid-vertical. */
