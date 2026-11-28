@@ -42,8 +42,9 @@ void desmume_display_push_frame(DesmumeDisplay *display, GBytes *frame,
 void desmume_display_set_layout(DesmumeDisplay *display, DesmumeLayout layout);
 void desmume_display_set_rotation(DesmumeDisplay *display, int degrees);
 
-/* `gap` is in framebuffer pixels, already scaled by the caller
- * (GTK3: nds_screen.gap_size * dstScale / 2). */
+/* `gap` is in native (256-wide) framebuffer pixels: the widget scales it by
+ * the presented frame's own scale factor, so it keeps its apparent size when
+ * a CPU video filter or the WebGPU upscaler enlarges the frame. */
 void desmume_display_set_gap(DesmumeDisplay *display, int gap);
 void desmume_display_set_swap(DesmumeDisplay *display, gboolean swap);
 

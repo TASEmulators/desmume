@@ -208,7 +208,13 @@ compute_geometry(DesmumeDisplay *self, int widget_w, int widget_h, Geometry *g)
 {
 	const double w = frame_width(self);
 	const double h = frame_height(self);
-	const double hybrid_gap = self->gap > 0 ? (double)self->gap : 0.0;
+	/* self->gap arrives in native (256-wide) framebuffer pixels.  GTK3 scales
+	 * it by the presented frame's own scale factor (gap_size * dstScale / 2),
+	 * which is what keeps it looking the same when a CPU video filter or the
+	 * WebGPU upscaler enlarges the frame.  At 1x this is a no-op. */
+	const double hybrid_gap = (self->gap > 0)
+		? (double)self->gap * w / DESMUME_NDS_W
+		: 0.0;
 
 	g->rotation = ((self->rotation % 360) + 360) % 360;
 	g->quarter = (g->rotation == 90) || (g->rotation == 270);

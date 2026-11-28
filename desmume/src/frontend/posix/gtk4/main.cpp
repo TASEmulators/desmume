@@ -1894,6 +1894,32 @@ static void ActionGpuFilter(GSimpleAction *action, GVariant *parameter, gpointer
 	SetActionStringState("gpufilter", state);
 }
 
+/* CPU video filter radio action (View > Video Filter).  The string target is a
+ * VideoFilterTypeID value; the bridge clamps an out-of-range value to None.
+ * Like GTK3 the switch is live: it applies to the next presented frame and
+ * needs no ROM reset. */
+static void
+ActionCpuFilter(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+	(void)user_data;
+
+	const char *value = g_variant_get_string(parameter, NULL);
+	int type = (value != NULL) ? (int)g_ascii_strtoll(value, NULL, 10) : 0;
+
+	desmume_emu_set_cpu_filter(type);
+	type = desmume_emu_get_cpu_filter();
+
+	if (pConfig != NULL)
+	{
+		pConfig->view_filter.set(type);
+		pConfig->save();
+	}
+
+	char state[16];
+	g_snprintf(state, sizeof(state), "%d", type);
+	SetActionStringState("cpufilter", state);
+}
+
 static void ActionFullscreen(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 {
 	(void)action;
@@ -2071,6 +2097,12 @@ static void OnConfigApplied(gpointer user_data)
 	g_snprintf(filter_state, sizeof(filter_state), "%d",
 	           (pConfig != NULL) ? pConfig->gpuFilter.get() : 0);
 	SetActionStringState("gpufilter", filter_state);
+
+	/* Same for the CPU video filter, which the Graphics page can change. */
+	char cpu_filter_state[16];
+	g_snprintf(cpu_filter_state, sizeof(cpu_filter_state), "%d",
+	           (pConfig != NULL) ? pConfig->view_filter.get() : 0);
+	SetActionStringState("cpufilter", cpu_filter_state);
 	SetStatus("Configuration applied");
 }
 
@@ -2232,6 +2264,7 @@ static const GActionEntry app_entries[] =
 	{ "view-statusbar",  NULL,             NULL, "true", StatusbarChanged },
 	{ "tool",           ActionTool,       "u",  NULL,   NULL },
 	{ "gpufilter",      ActionGpuFilter,  "s",  "'0'",  NULL },
+	{ "cpufilter",      ActionCpuFilter,  "s",  "'0'",  NULL },
 	{ "config",         ActionConfig,     NULL, NULL,   NULL },
 	{ "configpage",     ActionConfigPage, "s",  NULL,   NULL },
 	{ "cheatsdisable",  NULL,             NULL, "false", CheatsDisableChanged },
@@ -2446,6 +2479,24 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 		char filter_state[16];
 		g_snprintf(filter_state, sizeof(filter_state), "%d", filter);
 		SetActionStringState("gpufilter", filter_state);
+	}
+
+	/* CPU video filter.  The filter object is built on the first presented
+	 * frame, so restoring the selection here only records the type and the
+	 * thread count; the menu radio is synced to the clamped value. */
+	{
+		int type = pConfig->view_filter.get();
+		if ((type < 0) || (type >= desmume_emu_cpu_filter_type_count()))
+		{
+			type = 0;
+			pConfig->view_filter.set(0);
+		}
+		desmume_emu_set_cpu_filter(type);
+		desmume_emu_set_cpu_filter_threads(pConfig->view_filterThreads.get());
+
+		char cpu_filter_state[16];
+		g_snprintf(cpu_filter_state, sizeof(cpu_filter_state), "%d", type);
+		SetActionStringState("cpufilter", cpu_filter_state);
 	}
 
 	/* Push persisted emulation-speed settings into the core and mirror them

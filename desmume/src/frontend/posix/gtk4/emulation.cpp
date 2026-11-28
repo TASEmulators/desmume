@@ -608,6 +608,153 @@ desmume_emu_self_test_gpu_filter(void)
 	return (ok && has_pixels) ? TRUE : FALSE;
 }
 
+/* ---------------------------------------------------- CPU video filters
+ *
+ * GTK3 runs VideoFilter::RunFilter() on the stacked two-screen image and lets
+ * Cairo draw straight from the destination buffer.  GSK needs a GBytes, so the
+ * filtered frame is copied once into a pooled buffer here.  The unfiltered
+ * path keeps its zero-copy conversion, and the filter object only exists while
+ * a filter is selected, so an unused filter costs nothing (no worker threads,
+ * no buffers).  Everything below runs on the GTK main thread, the same thread
+ * that calls present_current_frame(). */
+static VideoFilter *sCpuFilter = NULL;
+static int sCpuFilterType = VideoFilterTypeID_None;
+static int sCpuFilterThreads = 0;   /* configured value; 0 = automatic */
+static int sCpuFilterSrcWidth = 0;
+static int sCpuFilterSrcHeight = 0;
+
+static void
+release_cpu_filter(void)
+{
+	delete sCpuFilter;
+	sCpuFilter = NULL;
+	sCpuFilterSrcWidth = 0;
+	sCpuFilterSrcHeight = 0;
+}
+
+int
+desmume_emu_cpu_filter_type_count(void)
+{
+	return (int)VideoFilterTypeIDCount;
+}
+
+const char *
+desmume_emu_cpu_filter_name(int type)
+{
+	if ((type < 0) || (type >= (int)VideoFilterTypeIDCount))
+	{
+		return NULL;
+	}
+
+	return VideoFilter::GetTypeStringByID((VideoFilterTypeID)type);
+}
+
+int
+desmume_emu_resolve_cpu_filter_threads(int configured)
+{
+	int threads = (configured > 0) ? configured : NDS_GetCPUCoreCount();
+
+	if (threads < 1)
+	{
+		threads = 1;
+	}
+	else if (threads > 64)
+	{
+		threads = 64;
+	}
+
+	return threads;
+}
+
+gboolean
+desmume_emu_set_cpu_filter(int type)
+{
+	if ((type < 0) || (type >= (int)VideoFilterTypeIDCount))
+	{
+		type = VideoFilterTypeID_None;
+	}
+
+	/* Re-selecting the current filter (the settings dialog applies everything
+	 * on OK) must not throw away and rebuild its buffers. */
+	if (type == sCpuFilterType)
+	{
+		return TRUE;
+	}
+
+	sCpuFilterType = type;
+
+	if (type == VideoFilterTypeID_None)
+	{
+		/* None is a plain memcpy inside RunFilter(), so skip the object
+		 * entirely: this is what makes the unfiltered path zero-copy again. */
+		release_cpu_filter();
+	}
+	else if (sCpuFilter != NULL)
+	{
+		sCpuFilter->ChangeFilterByID((VideoFilterTypeID)type);
+	}
+
+	return TRUE;
+}
+
+int
+desmume_emu_get_cpu_filter(void)
+{
+	return sCpuFilterType;
+}
+
+void
+desmume_emu_set_cpu_filter_threads(int threads)
+{
+	if (threads < 0)
+	{
+		threads = 0;
+	}
+	else if (threads > 64)
+	{
+		threads = 64;
+	}
+
+	if (threads == sCpuFilterThreads)
+	{
+		return;
+	}
+
+	sCpuFilterThreads = threads;
+
+	if (sCpuFilter != NULL)
+	{
+		sCpuFilter->SetThreadCount(
+			(size_t)desmume_emu_resolve_cpu_filter_threads(threads));
+	}
+}
+
+int
+desmume_emu_get_cpu_filter_threads(void)
+{
+	return sCpuFilterThreads;
+}
+
+/* Create the filter for the current source size, or resize the existing one
+ * when the 3D layer changed the framebuffer dimensions. */
+static void
+prepare_cpu_filter(size_t width, size_t height)
+{
+	if (sCpuFilter == NULL)
+	{
+		sCpuFilter = new VideoFilter(width, height, (VideoFilterTypeID)sCpuFilterType,
+		                             (size_t)desmume_emu_resolve_cpu_filter_threads(sCpuFilterThreads));
+	}
+	else if ((sCpuFilterSrcWidth != (int)width) ||
+	         (sCpuFilterSrcHeight != (int)height))
+	{
+		sCpuFilter->SetSourceSize(width, height);
+	}
+
+	sCpuFilterSrcWidth = (int)width;
+	sCpuFilterSrcHeight = (int)height;
+}
+
 /* ------------------------------------------- Screen presentation backend */
 
 /* The backend list is the same enumeration WGPURender already built for the
@@ -2112,6 +2259,7 @@ desmume_emu_shutdown(void)
 	sRunning = FALSE;
 
 	release_gpu_filter();
+	release_cpu_filter();
 
 	if (sHasROM)
 	{
@@ -2450,47 +2598,11 @@ run_core_frame(gboolean skip)
 	SPU_Emulate_user();
 }
 
-/* Convert the GPU's composite frame to BGRA8888 and hand it to the display.
- *
- * Performance note: this writes the color conversion straight into a pooled
- * opaque BGRA8888 buffer and transfers that GBytes to the sink. The previous
- * implementation ran VideoFilter::RunFilter() (a full-frame memcpy for the
- * None filter this frontend uses) and then the widget ran wrap_frame() (a
- * second full-frame memcpy plus a per-pixel alpha fixup). Both are gone:
- * ColorspaceConvertBuffer*Opaque already writes alpha=0xFF on every pixel,
- * so the pool buffer is a valid premultiplied B8G8R8A8 image for GDK as-is.
- * GTK3's Cairo path writes the conversion into the VideoFilter source buffer
- * and draws from it with zero copies; this path now does the same amount of
- * pixel work with no intermediate copies at all. */
+/* Colour-convert the core's composite buffer into `dst` as BGRA8888 with an
+ * opaque alpha, `pixel_count` pixels wide (both screens stacked). */
 static void
-present_current_frame(void)
+convert_frame_to_bgra(const NDSDisplayInfo &info, u32 *dst, size_t pixel_count)
 {
-	if (sFrameSink == NULL || sFramePool == NULL)
-	{
-		return;
-	}
-
-	const NDSDisplayInfo &info = GPU->GetDisplayInfo();
-	if ((info.masterCustomBuffer == NULL) || (info.customWidth == 0) ||
-	    (info.customHeight == 0))
-	{
-		return;
-	}
-
-	const size_t src_width = info.customWidth;
-	const size_t src_height = info.customHeight * 2;
-	const size_t pixel_count = src_width * src_height;
-	const gsize src_bytes = pixel_count * 4;
-
-	/* The Opaque converters fill alpha with 0xFF, so no alpha pass is needed. */
-	guchar *src_data = NULL;
-	GBytes *frame = frame_pool_acquire(src_bytes, &src_data);
-	if (frame == NULL)
-	{
-		return;
-	}
-
-	u32 *dst = (u32 *)src_data;
 	if (info.colorFormat == NDSColorFormat_BGR555_Rev)
 	{
 		ColorspaceConvertBuffer555xTo8888Opaque<true, false, BESwapNone>(
@@ -2508,9 +2620,102 @@ present_current_frame(void)
 		ColorspaceConvertBuffer888xTo8888Opaque<true, false>(
 			(const u32 *)info.masterCustomBuffer, dst, pixel_count);
 	}
+}
+
+/* Run the selected CPU video filter over the current core frame and return its
+ * result as a pooled BGRA8888 frame.  The filter owns both of its buffers, so
+ * the conversion goes into its source buffer and the destination is copied
+ * into the pool: one full-frame copy, which is the price of handing GSK a
+ * GBytes (GTK3 draws straight from the destination buffer instead).  Returns
+ * NULL when no frame could be produced, leaving the caller on the plain path. */
+static GBytes *
+run_cpu_filter(const NDSDisplayInfo &info, size_t width, size_t height,
+               guchar **out_data, int *out_width, int *out_height)
+{
+	prepare_cpu_filter(width, height);
+
+	convert_frame_to_bgra(info, sCpuFilter->GetSrcBufferPtr(), width * height);
+
+	const uint32_t *filtered = sCpuFilter->RunFilter();
+	const size_t dst_width = sCpuFilter->GetDstWidth();
+	const size_t dst_height = sCpuFilter->GetDstHeight();
+
+	if ((filtered == NULL) || (dst_width == 0) || (dst_height == 0))
+	{
+		return NULL;
+	}
+
+	const gsize dst_bytes = (gsize)dst_width * (gsize)dst_height * 4;
+	GBytes *frame = frame_pool_acquire(dst_bytes, out_data);
+	if (frame == NULL)
+	{
+		return NULL;
+	}
+
+	memcpy(*out_data, filtered, dst_bytes);
+	*out_width = (int)dst_width;
+	*out_height = (int)dst_height;
+
+	return frame;
+}
+
+/* Convert the GPU's composite frame to BGRA8888 and hand it to the display.
+ *
+ * Performance note: without a CPU filter this writes the color conversion
+ * straight into a pooled opaque BGRA8888 buffer and transfers that GBytes to
+ * the sink, so no intermediate copies happen at all (ColorspaceConvertBuffer
+ * *Opaque already writes alpha=0xFF, which is what GDK wants for a
+ * premultiplied B8G8R8A8 image).  With a CPU video filter selected the frame
+ * goes through filter/ first; see run_cpu_filter(). */
+static void
+present_current_frame(void)
+{
+	if (sFrameSink == NULL || sFramePool == NULL)
+	{
+		return;
+	}
+
+	const NDSDisplayInfo &info = GPU->GetDisplayInfo();
+	if ((info.masterCustomBuffer == NULL) || (info.customWidth == 0) ||
+	    (info.customHeight == 0))
+	{
+		return;
+	}
+
+	const size_t src_width = info.customWidth;
+	const size_t src_height = info.customHeight * 2;
 
 	int out_width = (int)src_width;
 	int out_height = (int)src_height;
+	guchar *src_data = NULL;
+	GBytes *frame = NULL;
+
+	/* CPU video filter (GTK3's View > Video filter).  Its output replaces the
+	 * plain frame, and becomes the input of the GPU stage below -- the same
+	 * order GTK3 uses, where the WebGPU presenter reads VideoFilter's
+	 * destination buffer.  A filter that cannot produce a frame falls back to
+	 * the plain path for this tick. */
+	if (sCpuFilterType != VideoFilterTypeID_None)
+	{
+		frame = run_cpu_filter(info, src_width, src_height, &src_data,
+		                       &out_width, &out_height);
+	}
+
+	if (frame == NULL)
+	{
+		/* The Opaque converters fill alpha with 0xFF, so no alpha pass is
+		 * needed. */
+		const gsize src_bytes = src_width * src_height * 4;
+		frame = frame_pool_acquire(src_bytes, &src_data);
+		if (frame == NULL)
+		{
+			return;
+		}
+
+		convert_frame_to_bgra(info, (u32 *)src_data, src_width * src_height);
+		out_width = (int)src_width;
+		out_height = (int)src_height;
+	}
 
 	/* P7a: run the selected GPU upscaler through the WebGPU off-screen path.
 	 * The result is read back into a second pooled buffer and forwarded to the

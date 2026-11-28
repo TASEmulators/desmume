@@ -197,6 +197,8 @@ struct ConfigDialog
 	GtkWidget *ndsDepth;
 	GtkWidget *depthLEqual;
 	GtkWidget *filterDrop;
+	GtkWidget *cpuFilterDrop;
+	GtkWidget *cpuFilterThreads;
 	GtkWidget *presentationDrop;
 
 	/* Sound tab. */
@@ -1514,6 +1516,44 @@ BuildGraphicTab(ConfigDialog *d)
 	d->smoothing = gtk_check_button_new_with_label("Smooth textures");
 	gtk_grid_attach(GTK_GRID(grid), d->smoothing, 0, 3, 2, 1);
 
+	/* CPU video filters (GTK3's View > Video filter).  The drop-down lists the
+	 * VideoFilterTypeID values in order, so the selected row is the type to
+	 * store.  These scale the frame in software before it reaches the widget,
+	 * which is why they work on every presentation path. */
+	section = NewSection("CPU video filter", &grid);
+	gtk_box_append(GTK_BOX(box), section);
+
+	GridLabel(GTK_GRID(grid), "Filter:", 0);
+	{
+		GtkStringList *names = NewStringList();
+		const int typeCount = desmume_emu_cpu_filter_type_count();
+
+		for (int type = 0; type < typeCount; ++type)
+		{
+			const char *name = desmume_emu_cpu_filter_name(type);
+			gtk_string_list_append(names, (name != NULL) ? name : "Unknown");
+		}
+
+		d->cpuFilterDrop = gtk_drop_down_new(G_LIST_MODEL(names), NULL);
+		gtk_widget_set_hexpand(d->cpuFilterDrop, TRUE);
+	}
+	gtk_grid_attach(GTK_GRID(grid), d->cpuFilterDrop, 1, 0, 1, 1);
+
+	GridLabel(GTK_GRID(grid), "Filter threads:", 1);
+	d->cpuFilterThreads = gtk_spin_button_new_with_range(0, 64, 1);
+	gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(d->cpuFilterThreads), TRUE);
+	gtk_widget_set_halign(d->cpuFilterThreads, GTK_ALIGN_START);
+	gtk_widget_set_tooltip_text(d->cpuFilterThreads,
+		"Number of worker threads used by CPU video filters. The default is "
+		"the number of CPU cores; 0 selects that automatic value.");
+	gtk_grid_attach(GTK_GRID(grid), d->cpuFilterThreads, 1, 1, 1, 1);
+
+	gtk_grid_attach(GTK_GRID(grid),
+	                NewHint("Filters that scale (HQ2x, 2xSaI, xBRZ, ...) enlarge "
+	                        "both screens by their factor. A change applies to "
+	                        "the next frame; the ROM does not need a reset."),
+	                0, 2, 2, 1);
+
 	/* WebGPU presentation options.  Like GTK3's "Screen presentation" combo,
 	 * this selects the rendering path: one row per WebGPU backend plus a
 	 * software (plain GdkTexture) row.  GPU filters only apply on a WebGPU
@@ -2461,6 +2501,11 @@ CollectValues(ConfigDialog *d)
 	config->gfx3dDepthLEqualFacing = gtk_check_button_get_active(
 		GTK_CHECK_BUTTON(d->depthLEqual)) != FALSE;
 
+	/* CPU video filter: the drop-down row is the VideoFilterTypeID. */
+	config->view_filter = (int)GetDropDown(d->cpuFilterDrop);
+	config->view_filterThreads = gtk_spin_button_get_value_as_int(
+		GTK_SPIN_BUTTON(d->cpuFilterThreads));
+
 	/* Sound. */
 	config->audio_enabled = gtk_check_button_get_active(
 		GTK_CHECK_BUTTON(d->audioEnabled)) != FALSE;
@@ -2703,6 +2748,11 @@ OnApplyClicked(GtkButton *button, gpointer user_data)
 		                               (filter != WGPUPresentUpscaler_Off));
 		d->config->presentationWGPUBackend = (int)backendMask;
 	}
+
+	/* CPU video filter.  Applied after the 3D settings above so a renderer
+	 * change has already settled the framebuffer size the filter copies. */
+	desmume_emu_set_cpu_filter(d->config->view_filter.get());
+	desmume_emu_set_cpu_filter_threads(d->config->view_filterThreads.get());
 
 	d->config->save();
 
@@ -2954,6 +3004,23 @@ Populate(ConfigDialog *d)
 	{
 		const int filter = config->presentationWGPU.get() ? config->gpuFilter.get() : 0;
 		SetDropDown(d->filterDrop, (guint)FilterIndexForValue(d, filter));
+	}
+
+	/* CPU video filter.  The row is the type, clamped to what this build
+	 * offers; GTK3 shows the resolved thread count when the config stores the
+	 * "automatic" 0, so the spin box never claims to use no threads at all. */
+	{
+		int type = config->view_filter.get();
+		if ((type < 0) || (type >= desmume_emu_cpu_filter_type_count()))
+		{
+			type = 0;
+		}
+		SetDropDown(d->cpuFilterDrop, (guint)type);
+
+		const int threads = config->view_filterThreads.get();
+		gtk_spin_button_set_value(GTK_SPIN_BUTTON(d->cpuFilterThreads),
+		                          (threads > 0) ? threads
+		                                        : desmume_emu_resolve_cpu_filter_threads(0));
 	}
 
 	/* Sound. */

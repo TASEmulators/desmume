@@ -1135,7 +1135,7 @@ P2a 的边界（P2b/P3 再做）→ 已在 P2b 收掉，见下。
 | 核心初始化 | `NDS_Init()` + `Change3DRendererByID(RENDERID_SOFTRASTERIZER)`；只注册 `SNDDummy`，不开音频设备 | `main.cpp:6657` / `gtk/desmume.cpp:33` |
 | 主循环 | `g_timeout_add(1000/60, OnFrameTick)`，主线程每 tick 一次 `desmume_emu_step()`；无 ROM 时空转 | `EmuLoop()` / `EmuSingleFrame()` |
 | 单帧 | `apply_keys()` → `NDS_begin/endProcessingInput()` → `NDS_exec<false>()` → `SPU_Emulate_user()` | `EmuProcessFrameInput()` / `desmume_cycle()` |
-| 取帧 | `GPU->GetDisplayInfo().masterCustomBuffer` → `ColorspaceConvertBuffer555xTo8888Opaque<true,false,BESwapNone>`（888 源走 `ColorspaceConvertBuffer888xTo8888Opaque<true,false>`）→ `VideoFilter(None)` → `DesmumeDisplay` | `Gtk3GPUEventHandler::DidFrameEnd()` `main.cpp:7663` / `PresentFrame()` `3369` |
+| 取帧 | `GPU->GetDisplayInfo().masterCustomBuffer` → `ColorspaceConvertBuffer555xTo8888Opaque<true,false,BESwapNone>`（888 源走 `ColorspaceConvertBuffer888xTo8888Opaque<true,false>`）→ 直写池化缓冲（选中 CPU 滤镜时先写 `VideoFilter` 源缓冲，P11）→ `DesmumeDisplay` | `Gtk3GPUEventHandler::DidFrameEnd()` `main.cpp:7663` / `PresentFrame()` `3369` |
 | ROM 选择 | `GtkFileDialog` 异步打开，过滤 `*.nds/*.rom/*.zip`；也接受命令行第一个普通文件；错误走 `GtkAlertDialog` | §4.6/D7 |
 | 键盘 | `DesmumeDisplay` 的 `key-event` 信号 → 15 键 latch → `NDS_setPad()`，默认键位与 GTK3 `gtk_kb_cfg` 一致 | `Key_Press/Release` `4500` / `update_keypad()` `477` |
 | 触摸 | `touch-press/move` → `NDS_setTouchPos(x,y)`，`touch-release` → `NDS_releaseTouch()`；坐标已由 P2b 映射为 NDS 逻辑值 | `EmuSingleFrame()` `5939` |
@@ -1145,7 +1145,7 @@ P3a 的边界（留给 P3b/P4-P8）：
 - 没有帧速限制/跳帧补偿、声音、Lua、OSD/HUD、录像、电影回放；当前帧率由 60 Hz GLib timeout 决定；
 - 没有手柄、按键重映射对话框、最近文件、ROM 卸载/重置动作；工具栏 Reset 仍是禁用占位；
 - ROM 解析发生在文件对话框回调里（同步），大 ROM 会短暂无响应；P3b 再用 `GTask` 挪到后台；
-- `VideoFilter` 固定 `VideoFilterTypeID_None`，GPU 帧缓冲保持原生 256×192、BGR555、单页；滤镜/缩放设置留到 P4/P7；
+- `VideoFilter` 当时固定 `VideoFilterTypeID_None`，GPU 帧缓冲保持原生 256×192、BGR555、单页；滤镜/缩放设置留到 P4/P7（CPU 滤镜已在 P11 补上，None 时仍是零拷贝直写）；
 - 没有可运行 ROM 与显示环境，本轮只做编译/链接验证与 `--help` 启动冒烟，画面需人工验收。
 
 验证：Arch/WSL GTK 4.24.1 下 `ninja gtk4/desmume` 链接通过；`gtk4/desmume --help` 正常退出；
@@ -1737,6 +1737,56 @@ GTK4 沿用既有的统一窗口，把三页扩成八页。
 - **未做**：对话框没有在真实显示器上打开过（本机无 X/Wayland）。上线前建议人工过一遍：
   ROM Info 的九行内容、导入 `.sav` 后游戏内读档、`Saves` 单选标记跟随启动配置、
   逐项关图层应只影响对应背景/OBJ。
+
+---
+
+### P11：CPU 视频滤镜（View → Video Filter，2026-11-28）
+
+**目标**：把 GTK3 的 CPU 滤镜配置搬到 GTK4——`View → Video Filter` 的 26 档选择、
+`config.view_filter` 的持久化，以及图形设置页里的线程数。GTK4 的帧路径原本直写池化
+缓冲（P6 重构，直接删掉了 `VideoFilter`），所以这次不只是接 UI，还要把滤镜重新接进
+`present_current_frame()`，同时保住 None 路径的零拷贝。
+
+| 路径 | 改动 |
+|---|---|
+| `gtk4/config_opts.h` | 新增 `OPT(view_filterThreads, int, 0, View, FilterThreads)`；`view_filter` 原本就有但一直没人读。section/key 与 GTK3 完全一致，两个前端的 `config.cfg` 可以互相读 |
+| `gtk4/emulation.h` | 新增 `desmume_emu_set/get_cpu_filter()`、`cpu_filter_type_count()` / `cpu_filter_name()`（下拉框用）、`set/get_cpu_filter_threads()`、`resolve_cpu_filter_threads()`。`type` 就是 `VideoFilterTypeID`，以纯 int 暴露，GTK 层仍不 include `filter/videofilter.h` |
+| `gtk4/emulation.cpp` | `sCpuFilter` 惰性创建/按帧尺寸 `SetSourceSize()`；`convert_frame_to_bgra()` 从原 `present_current_frame()` 抽出来复用；`run_cpu_filter()` 把转换写进滤镜源缓冲、`RunFilter()` 后把目标缓冲拷进池化帧。选 None 时直接 `delete` 滤镜对象（工作线程与两块缓冲一起释放），帧路径回到零拷贝。线程数解析与 GTK3 的 `ResolveVideoFilterThreadCount()` 同规则（0 → 核心数，钳 1..64） |
+| `gtk4/menu.ui` | View 菜单新增「Video Filter」子菜单 26 项（GTK3 漏了 6xBRZ，这里补齐，否则对话框能选、菜单勾不上）；`target` 用 `VideoFilterTypeID` 数值字符串，与 `app.gpufilter` 风格一致 |
+| `gtk4/main.cpp` | `app.cpufilter` 字符串 radio action + 写回 config；启动时校验越界值并恢复菜单勾选；`OnConfigApplied()` 把对话框里改过的滤镜同步回菜单 state |
+| `gtk4/configdialog.cpp` | 图形页新增「CPU video filter」段：Filter 下拉（按 `VideoFilterTypeID` 顺序列出 `VideoFilter::GetTypeStringByID()` 的名字，行号即 type）+ Filter threads 数字框（0..64，Populate 时把 0 显示成解析后的实际线程数，同 GTK3）；Apply 时调桥接 setter |
+| `gtk4/display.cpp` | 间隙按帧宽缩放（`gap * frame_w / 256`）。GTK3 的 `draw_params.gap` 是 `gap_size * dstScale / 2`，dstScale 含滤镜倍数；GTK4 原先直接用裸 gap，2× 滤镜下间隙只有一半宽。这条同时修好了 GPU 上采样路径的同一问题 |
+
+**设计要点**：
+- **只有选中滤镜才付拷贝**：None 时 `sCpuFilter` 为 NULL，帧路径与 P6 完全相同（转换直写
+  池化缓冲、GBytes 移交所有权）；选中滤镜时多一次全帧 memcpy——GSK 要 GBytes，而滤镜自己
+  持有目标缓冲，GTK3 是靠 Cairo 直接从目标缓冲画才省掉这一份。
+- **滤镜在 GPU 阶段之前**：与 GTK3 顺序一致（GTK3 的 WebGPU presenter 读的就是
+  `video->GetDstBufferPtr()`），所以两者可以叠加，CPU 滤镜的输出同时是 GPU 阶段的输入。
+- **切换不需要 reset**：滤镜只改呈现，不碰总线/BIOS/Slot，因此没有进 `ResetSignature()`。
+- **1.5× 滤镜的尺寸**：目标高度恒为偶数（384×3/2 = 576），满足 `push_frame()` 的
+  `height % 2 == 0`；`display` 用 `height/2` 当一屏，布局/旋转/触摸映射自然跟随，
+  与 GPU 上采样路径的既有做法相同。
+
+**已知行为（与 GTK3 完全一致，不是本次引入）**：`VideoFilter` 的线程切分把源图按整行块
+分给各线程且**不重叠**，因此会读相邻行的滤镜（HQ/S 系、2xSaI 系、xBRZ）在块边界几行上与
+单线程结果不同（实测 HQ2x 768 行里 18 行有差异、约 1.3% 像素；xBRZ 因为自身 4 行窗口，
+差异带更宽，±6 行）。这是共享引擎的设计取舍，GTK3/Windows/macOS 同样如此；想要无接缝
+把线程数设成 1 即可。
+
+**验证**（macOS，GTK 4.24.2）：
+- 本机没有 X11/Wayland/pcap，跑不了完整 meson 链接，改用 `clang++ -fsyntax-only` 逐个
+  过 `emulation.cpp` / `main.cpp` / `configdialog.cpp` / `display.cpp` / `config.cpp`，
+  零新增告警（只剩既有的 `gtk_css_provider_load_from_data` 弃用提示）
+- `menu.ui` 用 ElementTree 解析通过；脚本把 26 个 `app.cpufilter` 项的 label 与
+  `VideoFilterAttributesList` 的名字逐个归一化比对，0 处不符，id 覆盖 0..25 无缺
+- 独立测试程序（链接 `filter/*.cpp` + `videofilter.cpp` + `utils/task.cpp` + `common.cpp`，
+  不开窗口）走与 `prepare_cpu_filter()`/`run_cpu_filter()` 相同的调用序列：26 档的输出
+  尺寸全部符合 `scaleMultiply/scaleDivide`（2×/3×/4×/5×/6× 与两档 1.5×）、非 None 档
+  确实改变像素、`SetSourceSize(512,768)` + `ChangeFilterByID()` 后目标尺寸正确
+- **未做**：没有在真实显示器上跑过菜单与设置页；上线前建议人工过一遍：菜单选 HQ2x 画面
+  放大清晰、切回 None 恢复原尺寸且不掉帧、设置页线程数改成 1 后接缝消失、关掉再开程序
+  勾选保持、`View → Screen Gap` 在 2× 滤镜下宽度正常。
 
 ---
 

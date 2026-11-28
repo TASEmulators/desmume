@@ -196,6 +196,37 @@ guint32 desmume_emu_presentation_backend_mask(int index);
 void desmume_emu_set_presentation_backend(guint32 backend_mask);
 guint32 desmume_emu_get_presentation_backend(void);
 
+/* ---- CPU video filters (GTK3's View > Video filter) ------------------ */
+
+/* The CPU filters are the 32-bit software scalers in filter/.  They run
+ * between the core frame and the display, on the stacked two-screen image, so
+ * a 2x filter hands the widget a 512x768 frame (the widget treats height/2 as
+ * one screen and scales accordingly).
+ *
+ * `type` is a VideoFilterTypeID value: 0 selects None (the plain zero-copy
+ * path), 1..desmume_emu_cpu_filter_type_count()-1 one of the filters.  Any
+ * other value falls back to None.  Unlike the GPU filter this needs no device,
+ * so it works on any build.  Always returns TRUE. */
+gboolean desmume_emu_set_cpu_filter(int type);
+int desmume_emu_get_cpu_filter(void);
+
+/* Number of filter types and the display name of one ("HQ2x", "2xSaI", ...).
+ * The index doubles as the type passed to desmume_emu_set_cpu_filter(), which
+ * is what the settings dialog stores in its drop-down. */
+int desmume_emu_cpu_filter_type_count(void);
+const char *desmume_emu_cpu_filter_name(int type);
+
+/* Worker threads used by the CPU filters.  With `threads` 0 the bridge uses
+ * one per CPU core; a positive value is used as-is.  Both are clamped to
+ * 1..64 when resolved.  Changing this rebuilds the running filter's thread
+ * pool immediately. */
+void desmume_emu_set_cpu_filter_threads(int threads);
+int desmume_emu_get_cpu_filter_threads(void);
+
+/* Resolve a configured thread count to the number actually used, so the
+ * settings dialog can show what "automatic" means (GTK3 does the same). */
+int desmume_emu_resolve_cpu_filter_threads(int configured);
+
 /* ---- movie playback / recording (P4b) -------------------------------- */
 
 /* Start-from modes mirror START_FROM in movie.h; kept as an enum here so the

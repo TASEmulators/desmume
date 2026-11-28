@@ -390,6 +390,145 @@
           <attribute name='label' translatable='yes'>Screen _Gap</attribute>
           <attribute name='action'>app.gap</attribute>
         </item>
+        <submenu>
+          <attribute name='label' translatable='yes'>_Video Filter</attribute>
+          <section>
+            <item>
+              <attribute name='label' translatable='yes'>_None</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'0'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_LQ2x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'1'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>LQ2x_S</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'2'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_HQ2x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'3'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>HQ2x_S</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'4'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_HQ4x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'5'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_2xSaI</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'6'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Super 2xSaI</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'7'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>Super _Eagle</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'8'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Scanline</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'9'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Bilinear</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'10'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Nearest 2x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'11'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>Nearest _1.5x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'12'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>Nearest_+ 1.5x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'13'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_EPX</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'14'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>EPX_+</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'15'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>EPX 1_.5x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'16'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>EPX+ 1_.5x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'17'</attribute>
+            </item>
+          </section>
+          <section>
+            <item>
+              <attribute name='label' translatable='yes'>HQ4x_S</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'18'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>HQ3_x</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'23'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>HQ3x_S</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'24'</attribute>
+            </item>
+          </section>
+          <section>
+            <item>
+              <attribute name='label' translatable='yes'>_2xBRZ</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'19'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_3xBRZ</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'20'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_4xBRZ</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'21'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_5xBRZ</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'22'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_6xBRZ</attribute>
+              <attribute name='action'>app.cpufilter</attribute>
+              <attribute name='target' type='s'>'25'</attribute>
+            </item>
+          </section>
+        </submenu>
         <item>
           <attribute name='label' translatable='yes'>_Fullscreen</attribute>
           <attribute name='action'>app.fullscreen</attribute>
