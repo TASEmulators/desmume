@@ -1929,8 +1929,10 @@ ActionCpuFilter(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 /* GTK3's "Secondary Video Filter" (modify_interpolation() in gtk/main.cpp).
  * The stored number is a cairo_filter_t so the shared [View] SecondaryFilter
  * key keeps its GTK3 meaning; display.cpp maps it onto a GskScalingFilter.
- * GTK3's handler also accepted "gaussian", but its menu never offered it and
- * GSK has no counterpart, so it is not exposed here. */
+ * GTK3's handler accepted "gaussian" but its menu never offered it; here the
+ * entry exists so the whole cairo_filter_t range is reachable from the UI.
+ * GSK has no gaussian sampler, so display.cpp samples it linearly -- the same
+ * fallback cairo's image backend uses. */
 static const struct
 {
 	const char *key;
@@ -1941,6 +1943,7 @@ static const struct
 	{ "nearest",  CAIRO_FILTER_NEAREST },
 	{ "good",     CAIRO_FILTER_GOOD },
 	{ "bilinear", CAIRO_FILTER_BILINEAR },
+	{ "gaussian", CAIRO_FILTER_GAUSSIAN },
 	{ "best",     CAIRO_FILTER_BEST }
 };
 
@@ -2518,10 +2521,10 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 		SetActionBooleanState("swapscreens", pConfig->view_swap.get() ? TRUE : FALSE);
 		SetActionBooleanState("gap", pConfig->view_gap.get() ? TRUE : FALSE);
 
-		/* Secondary video filter.  The stored value is a cairo_filter_t; a
-		 * value with no menu entry (gaussian, only reachable by editing the
-		 * config by hand) is normalised to GTK3's nearest default so the
-		 * checkmark and what display.cpp samples stay in step. */
+		/* Secondary video filter.  The stored value is a cairo_filter_t; any
+		 * value outside the cairo range (only reachable by editing the config
+		 * by hand) is normalised to the nearest default so the checkmark and
+		 * what display.cpp samples stay in step. */
 		int secondary = pConfig->view_cairoFilter.get();
 		switch (secondary)
 		{
@@ -2529,6 +2532,7 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 		case CAIRO_FILTER_GOOD:
 		case CAIRO_FILTER_NEAREST:
 		case CAIRO_FILTER_BILINEAR:
+		case CAIRO_FILTER_GAUSSIAN:
 		case CAIRO_FILTER_BEST:
 			break;
 		default:

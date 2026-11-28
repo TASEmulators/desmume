@@ -522,7 +522,7 @@
               <attribute name='target'>nearest</attribute>
             </item>
             <item>
-              <attribute name='label' translatable='yes'>_Good</attribute>
+              <attribute name='label' translatable='yes'>Go_od</attribute>
               <attribute name='action'>app.interpolation</attribute>
               <attribute name='target'>good</attribute>
             </item>
@@ -530,6 +530,11 @@
               <attribute name='label' translatable='yes'>B_ilinear</attribute>
               <attribute name='action'>app.interpolation</attribute>
               <attribute name='target'>bilinear</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Gaussian</attribute>
+              <attribute name='action'>app.interpolation</attribute>
+              <attribute name='target'>gaussian</attribute>
             </item>
             <item>
               <attribute name='label' translatable='yes'>B_est</attribute>

@@ -8727,7 +8727,7 @@ common_gtk_main(GApplication *app, gpointer user_data)
     }
     g_simple_action_set_state(G_SIMPLE_ACTION(g_action_map_lookup_action(G_ACTION_MAP(app), "savetype")), g_variant_new_string(string.c_str()));
 
-    if (config.view_cairoFilter < CAIRO_FILTER_FAST || config.view_cairoFilter > CAIRO_FILTER_BILINEAR) {
+    if (config.view_cairoFilter < CAIRO_FILTER_FAST || config.view_cairoFilter > CAIRO_FILTER_GAUSSIAN) {
     	config.view_cairoFilter = CAIRO_FILTER_NEAREST;
     }
     Interpolation = (cairo_filter_t)config.view_cairoFilter.get();
@@ -8743,6 +8743,9 @@ common_gtk_main(GApplication *app, gpointer user_data)
             break;
         case CAIRO_FILTER_BILINEAR:
             string = "bilinear";
+            break;
+        case CAIRO_FILTER_GAUSSIAN:
+            string = "gaussian";
             break;
         case CAIRO_FILTER_BEST:
             string = "best";
