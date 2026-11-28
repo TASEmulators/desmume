@@ -2704,6 +2704,112 @@ clamp_gpu_target_size(int *width, int *height)
 	if (*height < 1) { *height = 1; }
 }
 
+/* Timing companion for DESMUME_GTK4_TIMING (which covers the widget side).
+ * DESMUME_GTK4_PROFILE=1 times the two stages that run on the emulation
+ * thread, per presented frame:
+ *   convert - colour conversion of the core frame into the pooled buffer
+ *   gpu     - the whole WebGPU stage: upload, filter chain, render, readback
+ * Prints mean/p50/p95/max every PROFILE_WINDOW frames to stderr.  Off by
+ * default: no clock reads and no samples on the hot path. */
+#define PROFILE_WINDOW 120
+
+typedef struct
+{
+	gint64 samples[PROFILE_WINDOW];
+	guint count;
+	gint64 total;
+} ProfileSeries;
+
+static struct
+{
+	gint initialized;
+	gboolean enabled;
+	ProfileSeries convert;
+	ProfileSeries gpu;
+	guint frames;
+} sProfile;
+
+static gboolean
+profile_enabled(void)
+{
+	if (!sProfile.initialized)
+	{
+		sProfile.initialized = 1;
+
+		const char *env = g_getenv("DESMUME_GTK4_PROFILE");
+		sProfile.enabled = (env != NULL) &&
+		                   ((g_strcmp0(env, "1") == 0) ||
+		                    (g_ascii_strcasecmp(env, "true") == 0));
+
+		if (sProfile.enabled)
+		{
+			g_printerr("[gtk4-profile] enabled, reporting every %d frames\n",
+			           PROFILE_WINDOW);
+		}
+	}
+
+	return sProfile.enabled;
+}
+
+static void
+profile_add(ProfileSeries *series, gint64 usec)
+{
+	if (series->count < PROFILE_WINDOW)
+	{
+		series->samples[series->count++] = usec;
+		series->total += usec;
+	}
+}
+
+static gint
+profile_compare(gconstpointer a, gconstpointer b)
+{
+	const gint64 va = *(const gint64 *)a;
+	const gint64 vb = *(const gint64 *)b;
+	return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+}
+
+static void
+profile_report(const ProfileSeries *series, const char *name)
+{
+	if (series->count == 0)
+	{
+		return;
+	}
+
+	gint64 sorted[PROFILE_WINDOW];
+	memcpy(sorted, series->samples, series->count * (gsize)sizeof(gint64));
+	qsort(sorted, series->count, sizeof(gint64), profile_compare);
+
+	const gdouble mean = (gdouble)series->total / (gdouble)series->count;
+	const gint64 p50 = sorted[series->count / 2];
+	const gint64 p95 = sorted[(series->count * 95) / 100];
+	const gint64 max = sorted[series->count - 1];
+
+	g_printerr("[gtk4-profile] %-7s n=%3u mean=%6.0fus p50=%6" G_GINT64_FORMAT
+	           "us p95=%6" G_GINT64_FORMAT "us max=%6" G_GINT64_FORMAT "us\n",
+	           name, series->count, mean, p50, p95, max);
+}
+
+static void
+profile_flush(void)
+{
+	if (++sProfile.frames < PROFILE_WINDOW)
+	{
+		return;
+	}
+
+	sProfile.frames = 0;
+	g_printerr("[gtk4-profile] ---- %d frames ----\n", PROFILE_WINDOW);
+	profile_report(&sProfile.convert, "convert");
+	profile_report(&sProfile.gpu, "gpu");
+
+	sProfile.convert.count = 0;
+	sProfile.convert.total = 0;
+	sProfile.gpu.count = 0;
+	sProfile.gpu.total = 0;
+}
+
 /* Convert the GPU's composite frame to BGRA8888 and hand it to the display.
  *
  * Performance note: without a CPU filter this writes the color conversion
@@ -2729,6 +2835,10 @@ present_current_frame(void)
 
 	const size_t src_width = info.customWidth;
 	const size_t src_height = info.customHeight * 2;
+
+	const gboolean profiling = profile_enabled();
+	const gint64 frame_start = profiling ? g_get_monotonic_time() : 0;
+	gint64 convert_done = 0;
 
 	int out_width = (int)src_width;
 	int out_height = (int)src_height;
@@ -2761,6 +2871,13 @@ present_current_frame(void)
 		out_width = (int)src_width;
 		out_height = (int)src_height;
 	}
+
+	if (profiling)
+	{
+		convert_done = g_get_monotonic_time();
+	}
+
+	const gint64 gpu_start = profiling ? g_get_monotonic_time() : 0;
 
 	/* P7a: run the selected GPU upscaler through the WebGPU off-screen path.
 	 * The result is read back into a second pooled buffer and forwarded to the
@@ -2846,6 +2963,18 @@ present_current_frame(void)
 
 	/* Ownership of `frame` transfers to the sink. */
 	sFrameSink(frame, out_width, out_height, sFrameSinkData);
+
+	if (profiling)
+	{
+		profile_add(&sProfile.convert, convert_done - frame_start);
+
+		if (sGpuFilterReady && sGpuFilterPresent != NULL)
+		{
+			profile_add(&sProfile.gpu, g_get_monotonic_time() - gpu_start);
+		}
+
+		profile_flush();
+	}
 }
 
 /* Number of emulated frames run per tick when the frame-rate limiter is off
