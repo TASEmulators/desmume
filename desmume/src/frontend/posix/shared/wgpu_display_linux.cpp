@@ -141,22 +141,19 @@ void WGPULinuxDisplay::setClientSize(int width, int height, int scale)
 		return;
 	}
 
-	if (this->_wayland)
-	{
-		static_cast<LinuxWaylandPresentWindow *>(this->_window)->setClientSize(width, height, scale);
-	}
-
-	// X11 can query the size itself, so there is nothing to push there.
+	// The adapter decides what to do with it: the Wayland one sizes its
+	// subsurface, the X11 one queries the window itself and ignores it.
+	this->_window->setClientSize(width, height, scale);
 }
 
 void WGPULinuxDisplay::setClientPosition(int x, int y)
 {
-	if ( (this->_window == NULL) || !this->_wayland )
+	if (this->_window == NULL)
 	{
 		return;
 	}
 
-	static_cast<LinuxWaylandPresentWindow *>(this->_window)->setClientPosition(x, y);
+	this->_window->setClientPosition(x, y);
 }
 
 void WGPULinuxDisplay::setvsync(bool vsync)

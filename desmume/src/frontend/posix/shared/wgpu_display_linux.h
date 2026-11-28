@@ -59,11 +59,11 @@ public:
 	// presentation path takes over.
 	void kill();
 
-	// Wayland only: GTK knows the new size from its configure event. The size
-	// is in physical pixels; `scale` is GDK's integer buffer scale.
+	// Forwarded to the native-window adapter, which may ignore them: a child
+	// surface (Wayland) needs its size and position pushed in, a window that
+	// can be queried directly (X11) does not. The size is in physical pixels;
+	// `scale` is GDK's integer buffer scale.
 	void setClientSize(int width, int height, int scale);
-
-	// Wayland only: position of the drawing area inside the toplevel surface.
 	void setClientPosition(int x, int y);
 
 	void setvsync(bool vsync);

@@ -22,6 +22,7 @@
 */
 
 #include "display.h"
+#include "../shared/wgpu_present_layout.h"
 
 #include <string.h>
 
@@ -191,17 +192,11 @@ static guint display_signals[SIG_LAST];
 
 /* ---------------------------------------------------------------- layout */
 
-typedef struct
-{
-	double bw, bh;     /* unrotated image size, framebuffer pixels */
-	double fit_w, fit_h; /* the same size after 90/270 rotation */
-	double scale;      /* widget pixels per framebuffer pixel */
-	double hs;         /* hybrid big-screen scale; 0 outside hybrid layouts */
-	double gap;        /* effective gap, framebuffer pixels */
-	int rotation;
-	gboolean quarter;
-	gboolean hybrid;
-} Geometry;
+/* The layout itself lives in shared/wgpu_present_layout.h: the presenter has to
+ * be handed rectangles that agree with this widget's hit testing, so the two
+ * cannot each own a copy of the arithmetic. `Geometry` is the metrics struct
+ * that comes out of it. */
+typedef WGPUPresentLayoutMetrics Geometry;
 
 static double
 frame_width(const DesmumeDisplay *self)
@@ -215,98 +210,38 @@ frame_height(const DesmumeDisplay *self)
 	return self->frame_h > 0 ? (double)self->frame_h : DESMUME_NDS_H;
 }
 
+/* The shared layout code speaks its own enum so it does not have to know about
+ * GTK; the two have to stay in lockstep. */
+static_assert((int)DESMUME_LAYOUT_VERTICAL == (int)WGPU_PRESENT_LAYOUT_VERTICAL &&
+              (int)DESMUME_LAYOUT_HORIZONTAL == (int)WGPU_PRESENT_LAYOUT_HORIZONTAL &&
+              (int)DESMUME_LAYOUT_SINGLE == (int)WGPU_PRESENT_LAYOUT_SINGLE &&
+              (int)DESMUME_LAYOUT_HYBRID_EQUAL == (int)WGPU_PRESENT_LAYOUT_HYBRID_EQUAL &&
+              (int)DESMUME_LAYOUT_HYBRID_VERTICAL == (int)WGPU_PRESENT_LAYOUT_HYBRID_VERTICAL,
+              "DesmumeLayout and WGPUPresentLayoutKind must share their values");
+
+static WGPUPresentLayoutInput
+layout_input(const DesmumeDisplay *self, int widget_w, int widget_h)
+{
+	WGPUPresentLayoutInput in;
+
+	in.frameWidth = (int)frame_width(self);
+	in.frameHeight = (int)frame_height(self);
+	in.layout = (int)self->layout;
+	in.rotation = self->rotation;
+	in.gap = self->gap;
+	in.swap = (self->swap != FALSE);
+	in.hybridScale = self->hybrid_scale;
+	in.widgetWidth = widget_w;
+	in.widgetHeight = widget_h;
+
+	return in;
+}
+
 static void
 compute_geometry(DesmumeDisplay *self, int widget_w, int widget_h, Geometry *g)
 {
-	const double w = frame_width(self);
-	const double h = frame_height(self);
-	/* self->gap arrives in native (256-wide) framebuffer pixels.  GTK3 scales
-	 * it by the presented frame's own scale factor (gap_size * dstScale / 2),
-	 * which is what keeps it looking the same when a CPU video filter or the
-	 * WebGPU upscaler enlarges the frame.  At 1x this is a no-op. */
-	const double hybrid_gap = (self->gap > 0)
-		? (double)self->gap * w / DESMUME_NDS_W
-		: 0.0;
-
-	g->rotation = ((self->rotation % 360) + 360) % 360;
-	g->quarter = (g->rotation == 90) || (g->rotation == 270);
-	g->hybrid = (self->layout == DESMUME_LAYOUT_HYBRID_EQUAL) ||
-	            (self->layout == DESMUME_LAYOUT_HYBRID_VERTICAL);
-
-	/* GTK3 only applies the gap to vertical and hybrid layouts. */
-	g->gap = (self->layout == DESMUME_LAYOUT_VERTICAL || g->hybrid)
-	       ? hybrid_gap : 0.0;
-
-	g->hs = 0.0;
-	switch (self->layout)
-	{
-	case DESMUME_LAYOUT_HORIZONTAL:
-		g->bw = 2.0 * w;
-		g->bh = h;
-		break;
-	case DESMUME_LAYOUT_SINGLE:
-		g->bw = w;
-		g->bh = h;
-		break;
-	case DESMUME_LAYOUT_HYBRID_EQUAL:
-	case DESMUME_LAYOUT_HYBRID_VERTICAL:
-	{
-		double hs = self->hybrid_scale;
-
-		if (hs <= 0.0)
-		{
-			if (self->layout == DESMUME_LAYOUT_HYBRID_EQUAL)
-			{
-				/* gtk/main.cpp:3168 -- (dstH + gap) / (dstH / 2) */
-				hs = (2.0 * h + g->gap) / h;
-			}
-			else
-			{
-				/* gtk/main.cpp:2444 calc_hybrid_vertical_params().  GTK3
-				 * swaps daW/daH for quarter turns before computing. */
-				const double avail_w = g->quarter ? (double)widget_h : (double)widget_w;
-				const double avail_h = g->quarter ? (double)widget_w : (double)widget_h;
-				const double ratio1 = MIN(avail_w / w, avail_h / (2.0 * h + g->gap));
-
-				if (ratio1 > 0.0)
-				{
-					const double rem = avail_w - w * ratio1;
-					const double ratio2 = MIN(rem / w, avail_h / h);
-					hs = ratio2 / ratio1;
-				}
-				else
-				{
-					hs = (2.0 * h + g->gap) / h;
-				}
-			}
-		}
-
-		/* A degenerate allocation (measure phase, zero-size widget) must not
-		 * produce a negative or zero big screen. */
-		if (hs < 1.0)
-		{
-			hs = 1.0;
-		}
-		g->hs = hs;
-		g->bw = w * (hs + 1.0);
-		g->bh = 2.0 * h + g->gap;
-		break;
-	}
-	case DESMUME_LAYOUT_VERTICAL:
-	default:
-		g->bw = w;
-		g->bh = 2.0 * h + g->gap;
-		break;
-	}
-
-	g->fit_w = g->quarter ? g->bh : g->bw;
-	g->fit_h = g->quarter ? g->bw : g->bh;
-
-	g->scale = MIN((double)widget_w / g->fit_w, (double)widget_h / g->fit_h);
-	if (!(g->scale > 0.0))
-	{
-		g->scale = 1.0;
-	}
+	const WGPUPresentLayoutInput in = layout_input(self, widget_w, widget_h);
+	WGPUPresentLayoutCompute(in, g);
 }
 
 /* Position of one screen in unrotated base coordinates.  FALSE means hidden
@@ -315,62 +250,20 @@ static gboolean
 screen_rect(DesmumeDisplay *self, const Geometry *g, gboolean bottom,
             double *out_x, double *out_y, double *out_w, double *out_h)
 {
-	const double w = frame_width(self);
-	const double h = frame_height(self);
+	const WGPUPresentLayoutInput in = layout_input(self, 0, 0);
+	WGPUPresentLayoutRect rect;
 
-	switch (self->layout)
+	if (!WGPUPresentLayoutScreenRect(in, *g, (bottom != FALSE), &rect))
 	{
-	case DESMUME_LAYOUT_VERTICAL:
-		*out_x = 0.0;
-		*out_y = (bottom == (gboolean)self->swap) ? 0.0 : h + g->gap;
-		*out_w = w;
-		*out_h = h;
-		return TRUE;
-
-	case DESMUME_LAYOUT_HORIZONTAL:
-		*out_x = (bottom == (gboolean)self->swap) ? 0.0 : w;
-		*out_y = 0.0;
-		*out_w = w;
-		*out_h = h;
-		return TRUE;
-
-	case DESMUME_LAYOUT_SINGLE:
-		/* GTK3: the top screen is hidden when swapped, the bottom one
-		 * otherwise.  Only the visible screen can receive touch input. */
-		if (bottom != (gboolean)self->swap)
-		{
-			return FALSE;
-		}
-		*out_x = 0.0;
-		*out_y = 0.0;
-		*out_w = w;
-		*out_h = h;
-		return TRUE;
-
-	case DESMUME_LAYOUT_HYBRID_EQUAL:
-	case DESMUME_LAYOUT_HYBRID_VERTICAL:
-		if (bottom == (gboolean)self->swap)
-		{
-			/* Big screen: gtk/main.cpp:2392 / 2426 scale it in place. */
-			*out_x = 0.0;
-			*out_y = 0.0;
-			*out_w = w * g->hs;
-			*out_h = h * g->hs;
-		}
-		else
-		{
-			/* Small screen: drawTopScreen() puts it at (w*hs, 0),
-			 * drawBottomScreen() at (w*hs, h+gap). */
-			*out_x = w * g->hs;
-			*out_y = bottom ? h + g->gap : 0.0;
-			*out_w = w;
-			*out_h = h;
-		}
-		return TRUE;
-
-	default:
 		return FALSE;
 	}
+
+	*out_x = rect.x;
+	*out_y = rect.y;
+	*out_w = rect.w;
+	*out_h = rect.h;
+
+	return TRUE;
 }
 
 /* Same matrix the snapshot() transform builds, so inverse mapping is exact. */
@@ -394,10 +287,19 @@ compute_transform_matrix(const Geometry *g, int width, int height,
 static void
 scale_rect(const Geometry *g, double *x, double *y, double *w, double *h)
 {
-	*x = (*x - g->fit_w / 2.0) * g->scale;
-	*y = (*y - g->fit_h / 2.0) * g->scale;
-	*w = *w * g->scale;
-	*h = *h * g->scale;
+	WGPUPresentLayoutRect rect;
+
+	rect.x = *x;
+	rect.y = *y;
+	rect.w = *w;
+	rect.h = *h;
+
+	WGPUPresentLayoutScaleRect(*g, &rect);
+
+	*x = rect.x;
+	*y = rect.y;
+	*w = rect.w;
+	*h = rect.h;
 }
 
 /* Map GTK3's cairo_filter_t onto what GSK can do.  GskTextureNode (from
@@ -496,7 +398,7 @@ desmume_display_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 	if (g.gap > 0.0)
 	{
 		const GdkRGBA gap_color = { 0.3, 0.3, 0.3, 1.0 };
-		double gap_x = g.hybrid > 0.0 ? frame_width(self) * g.hs : 0.0;
+		double gap_x = g.hybrid ? frame_width(self) * g.hs : 0.0;
 		double gap_y = frame_height(self);
 		double gap_w = frame_width(self);
 		double gap_h = g.gap;

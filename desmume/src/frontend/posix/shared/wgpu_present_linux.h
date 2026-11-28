@@ -75,13 +75,13 @@ public:
 	// Wayland reports the size asynchronously through xdg_surface.configure(),
 	// so the frontend has to push it in. `scale` is the integer GDK buffer
 	// scale; the subsurface uses it so that its physical buffer size matches
-	// the parent's logical size.
-	void setClientSize(int width, int height, int scale);
+	// the parent's logical size. X11 needs neither and keeps the no-ops.
+	void setClientSize(int width, int height, int scale) override;
 
 	// Position of the drawing area inside GDK's top-level wl_surface. GDK's
 	// Wayland backend returns the toplevel surface for child windows, so the
 	// subsurface has to be moved below the menu and toolbar.
-	void setClientPosition(int x, int y);
+	void setClientPosition(int x, int y) override;
 
 	bool getClientSize(int *width, int *height) const;
 	void *createSurface(void *instance);

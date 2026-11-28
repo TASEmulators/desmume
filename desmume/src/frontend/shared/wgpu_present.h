@@ -136,6 +136,32 @@ public:
 	// Return false once the native window is gone, so the core can tear the
 	// surface down instead of drawing into it (dropped X11 connection, ...).
 	virtual bool isAlive() const { return true; }
+
+	// Geometry push-back for a window whose surface is not the whole native
+	// window. A frontend that presents into a child surface (GTK4 opens one
+	// under its toplevel, since GDK owns the only surface there) has to say
+	// where that child is, how big it is and when it must disappear. A window
+	// that can query itself instead (Win32, X11) keeps these defaults.
+	//
+	// `width`/`height` are physical pixels, `scale` the integer buffer scale of
+	// the parent surface (>= 1); `x`/`y` are in the parent surface's coordinate
+	// space, which on Wayland is logical pixels.
+	virtual void setClientSize(int width, int height, int scale)
+	{
+		(void)width; (void)height; (void)scale;
+	}
+
+	virtual void setClientPosition(int x, int y)
+	{
+		(void)x; (void)y;
+	}
+
+	// Hides the presented area without tearing the swap chain down: a menu is
+	// open above it, or the drawing area is unmapped.
+	virtual void setVisible(bool visible)
+	{
+		(void)visible;
+	}
 };
 
 class WGPUPresent
