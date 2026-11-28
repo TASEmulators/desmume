@@ -285,13 +285,36 @@ GTK4 目前**没有 HUD 实现**（`gtk4/` 下除注释外无 OSD 代码），�
 
 | 阶段 | 内容 | 产物 | 验收 |
 |---|---|---|---|
-| **P1** | `WGPUPresentHost` 抽象：把 `setClientSize/Position/Visible` 提升为通用接口；几何计算收敛到 `shared/` 纯函数；Windows 与 GTK3 接入新接口 | 纯重构，行为不变 | 三个前端编译通过；截图逐像素对比与改动前一致 |
+| **P1** ✅ | `WGPUPresentHost` 抽象：把 `setClientSize/Position/Visible` 提升为通用接口；几何计算收敛到 `shared/` 纯函数；Windows 与 GTK3 接入新接口 | 纯重构，行为不变 | 三个前端编译通过；截图逐像素对比与改动前一致 |
 | **P2** | GTK4 / Wayland overlay：子 surface + 位置/尺寸跟随 + `present()` 取代 `presentOffscreen()` + 回退开关 | 可用特性 | 见第 9 节指标；拖动/缩放窗口无错位；触控正常 |
 | **P3** | GTK4 / X11 子窗口：`XCreateWindow` + 空 input shape + 菜单遮挡 hook | 可用特性 | 同上；右键菜单/对话框不被遮挡 |
 | **P4** | 度量与回归：`present()` 内不再有回读的计数器、呈现计时、文档 | 可观测性 | `DESMUME_GTK4_PROFILE` 的 `gpu` 段落到链耗时量级 |
 | **P5**（可选） | L1+：跳过 CPU 的 555→8888 转换，直接上传 555（0.19 MB/帧，是现在的 1/4 带宽），在 GPU 里做反包 + 背光 uniform | 降低唯一一次上传的成本 | 上传带宽下降 4×；画面与现在逐像素一致 |
 
 P5 的前提是把 HUD 全部搬到 overlay（否则 CPU 侧仍要合成）。它是纯优化，可以最后做。
+
+### 8.1 P1 实施记录（已完成，`c4d9a46a`）
+
+落地的内容：
+
+- `WGPUPresentWindow` 新增 `setClientSize()` / `setClientPosition()` / `setVisible()`，
+  默认实现为空；Wayland 适配器 `override` 前两个，Win32/X11 继续用默认。
+- `WGPULinuxDisplay::setClientSize/Position` 改为无条件转发给适配器（原先靠
+  `static_cast<LinuxWaylandPresentWindow*>` + `_wayland` 判断），前端不必再知道后端是哪一种。
+- 新增 `posix/shared/wgpu_present_layout.h`：布局算术（bw/bh、fit、scale、hybrid 大屏比例、
+  每屏矩形、`p' = (p - fit/2) * scale`）以纯函数形式收敛到一处，GTK4 的 `Geometry` 变成它的
+  `typedef`，`compute_geometry()` / `screen_rect()` / `scale_rect()` 全部改为调用它。
+- GTK3 的几何**没有动**：它走的是 cairo 矩阵那条路，搬运它属于独立一步，等 overlay 路径
+  稳定后再做。
+- `setVisible()` 只声明、还没有调用者，第一个使用者是 P3 的 X11 菜单遮挡。
+
+等价性验证方式（不是靠肉眼）：
+
+- 对拍程序 `layout_equiv.cpp` 用公开 API 驱动 48 个用例（5 种布局 × 旋转 × gap × swap ×
+  显式 hybrid 比例），每组打印滤镜链目标尺寸 + 两屏各 3 个点的 widget→NDS 映射；
+  用 HEAD 的 `display.cpp` 与本版各编一份二进制，输出**逐字节相同**。
+- 两个前端（gtk3 / gtk4）均编译通过且无新增告警；WSLg 下带 ROM 跑 360 帧，
+  `DESMUME_GTK4_PROFILE` 的 `convert` / `gpu` 两段数值与重构前同量级。
 
 ---
 
