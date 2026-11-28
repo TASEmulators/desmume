@@ -2790,15 +2790,26 @@ int main(int argc, char *argv[])
 
 	/* GtkApplication does not declare G_APPLICATION_HANDLES_OPEN, so a ROM on
 	 * the command line arrives as a plain argument.  Use the first existing
-	 * regular file and ignore anything else (GTK's own options included). */
+	 * regular file as the ROM and drop it from the vector g_application_run()
+	 * receives: GApplication treats a leftover positional argument as "this
+	 * application can not open files" and quits before the window is ever
+	 * built, which made this path dead code.  Everything else (GTK's own
+	 * options included) is passed through untouched. */
+	char **app_argv = g_new0(char *, (gsize)argc + 1);
+	int app_argc = 0;
+
+	app_argv[app_argc++] = argv[0];
+
 	for (int i = 1; i < argc; ++i)
 	{
-		if ((argv[i][0] != '-') && g_file_test(argv[i], G_FILE_TEST_IS_REGULAR))
+		if ((sInitialRom == NULL) &&
+		    (argv[i][0] != '-') && g_file_test(argv[i], G_FILE_TEST_IS_REGULAR))
 		{
-			g_free(sInitialRom);
 			sInitialRom = g_strdup(argv[i]);
-			break;
+			continue;
 		}
+
+		app_argv[app_argc++] = argv[i];
 	}
 
 	GtkApplication *app = gtk_application_new("org.desmume.DeSmuME.GTK4",
@@ -2854,7 +2865,8 @@ int main(int argc, char *argv[])
 			app, "app.orient('hybrid_vertical')", hybrid_vertical_accels);
 	}
 
-	const int status = g_application_run(G_APPLICATION(app), argc, argv);
+	const int status = g_application_run(G_APPLICATION(app), app_argc, app_argv);
+	g_free(app_argv);
 
 	/* The window close handler already did this, but ActionQuit and a
 	 * programmatic quit bypass it.  Stop here too before touching the core. */
