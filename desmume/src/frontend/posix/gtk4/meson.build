@@ -41,6 +41,8 @@ desmume_src = [
   '../../shared/memory_viewer_core.cpp',
   '../../shared/disassembly_core.cpp',
   '../shared/sndsdl.cpp',
+  # inotify / kqueue / stat-poll watcher, shared with GTK3 (Lua console reload).
+  '../shared/file_watcher.cpp',
   # Keyboard/joystick tables and turbo/antipodal logic, shared with GTK3.
   '../shared/ctrlssdl.cpp',
   'config.cpp',

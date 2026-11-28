@@ -411,7 +411,8 @@ static void desmume_display_snapshot(GtkWidget *w, GtkSnapshot *snap)
   Cairo 的 `CAIRO_FILTER_NEAREST`。GTK 4.10 起的 `GskTextureScaleNode` 可以指定
   LINEAR / NEAREST / TRILINEAR，P12 已用它接上 GTK3 的 "Secondary Video Filter"（默认 nearest）；
   注意该滤波只在**节点自身缩放**时生效，缩放必须做进节点 bounds 而不是祖先变换，否则 GSK 会把它
-  当成 1:1 的普通纹理节点、退回线性。
+  当成 1:1 的普通纹理节点、退回线性。GSK 没有 gaussian 采样器，`CAIRO_FILTER_GAUSSIAN`
+  按 LINEAR 处理（cairo 的 image 后端本身也是这个回退）。
 - 需要"点对点"或自定义 shader 时（upscaler），才走 wgpu。
 
 ### 4.4 输入
@@ -1250,7 +1251,7 @@ ramwatch 的 editor 两处 entry 已全部切过去。
 | 路径 | 说明 |
 |---|---|
 | `posix/gtk4/tools/movie.{h,cpp}` | Play/Record 两个模态式表单窗口；`GtkFileDialog` 异步选文件；`GtkAlertDialog` 报错；共享 `movie_info_core.cpp` 做 DSM 头解析/比对/评论改写； GTK 4.24 已移除 `gtk_radio_button_*`（用 `GtkCheckButton` + `set_group`）与 `gtk_calendar_select_month/day`（用 `gtk_calendar_set_date(GDateTime*)`） |
-| `posix/gtk4/tools/luaScriptConsole.{h,cpp}` | Lua 控制台：多窗口（uid→console map）、inotify 文件监听 + 重载、`GtkDropTarget` 拖入脚本、`GtkFileDialog` 浏览、`GtkAlertDialog` About；`OpenLuaContext` 的 print/onstart/onstop 回调经 `G_PRIORITY_DEFAULT` idle 回主线程；引擎 UI hooks（popup/openscript/输入/菜单）未安装，走 `lua-engine.h` 的平台中立 fallback（CLI/GTK2 同款） |
+| `posix/gtk4/tools/luaScriptConsole.{h,cpp}` | Lua 控制台：多窗口（uid→console map）、文件变更自动重载（P13 起走共享 `posix/shared/file_watcher`：inotify / kqueue / stat 轮询）、`GtkDropTarget` 拖入脚本、`GtkFileDialog` 浏览、`GtkAlertDialog` About；`OpenLuaContext` 的 print/onstart/onstop 回调经 `G_PRIORITY_DEFAULT` idle 回主线程；引擎 UI hooks（popup/openscript/输入/菜单）未安装，走 `lua-engine.h` 的平台中立 fallback（CLI/GTK2 同款） |
 | `posix/gtk4/emulation.{h,cpp}` | 新增 `desmume_emu_load_movie/save_movie/stop_movie/movie_active/rom_base_name` 桥接；播放前自动暂停；`FCEUI_SaveMovie` 的 UTF-8→`std::wstring` 转换复用 `utils/xstring.h` 的 `mbstowcs()` |
 | `posix/gtk4/main.{cpp}`, `menu.ui` | `app.playmovie/recordmovie/stopmovie` 与 `app.luaconsole/closeluascripts/aboutlua`（后者 `#if HAVE_LUA`）；`stopmovie` 随 movieMode 启停；Tools 菜单加两组条目 |
 
@@ -1802,13 +1803,18 @@ GTK4 沿用既有的统一窗口，把三页扩成八页。
 
 **GTK3 侧审查结果**（`frontend/posix/gtk/`）：
 - 配置：`OPT(view_cairoFilter, int, 3, View, SecondaryFilter)`，默认 3 = `CAIRO_FILTER_NEAREST`；
-- 菜单：View → "S_econdary Video Filter"，5 项 Fast / Nearest-neighbor / Good / Bilinear / Best
-  （字符串 target `fast/nearest/good/bilinear/best`，action 名 `app.interpolation`，默认 state
-  `"nearest"`）；`Modify_Interpolation()` 另外还认 `gaussian`，但菜单从未提供；
+- 菜单：View → "S_econdary Video Filter"，Fast / Nearest-neighbor / Good / Bilinear /
+  Gaussian / Best（字符串 target `fast/nearest/good/bilinear/gaussian/best`，action 名
+  `app.interpolation`，默认 state `"nearest"`）。Gaussian 这一项是 2026-11-28 补的：
+  `Modify_Interpolation()` 早就认 `gaussian`，但菜单一直没给，等于选不到；
 - 生效点：`drawScreen()` 里 `cairo_pattern_set_filter(cairo_get_source(cr), Interpolation)`，
   即**整块屏幕面绘制到窗口时**的采样方式（与 CPU 滤镜 `VideoFilter` 是两码事：后者先缩放像素，
   前者再决定怎么把结果贴到窗口）；
 - 启动：`Interpolation = (cairo_filter_t)config.view_cairoFilter.get();` 并把菜单 state 同步。
+- **修掉的两个既有缺陷**（补 gaussian 时暴露）：① 启动钳位写的是 `> CAIRO_FILTER_BILINEAR`，
+  把合法的 gaussian(5) 当成非法值、静默改回 nearest；② 同一处的 `switch (Interpolation)`
+  缺 `CAIRO_FILTER_GAUSSIAN` 分支，`string` 会残留上一个 switch（savetype）的值，把
+  `app.interpolation` 的 state 写成 `"flash-4m"` 之类、导致菜单一个都不勾选。
 
 **GTK4 侧改动**：
 
@@ -1816,8 +1822,13 @@ GTK4 沿用既有的统一窗口，把三页扩成八页。
 |---|---|
 | `gtk4/display.{h,cpp}` | 新增 `desmume_display_set_secondary_filter(display, cairo_filter)`，参数就是 GTK3 存的 `cairo_filter_t` 整数（共享 `config.cfg` 语义不变）。内部映射到 `GskScalingFilter`：NEAREST → NEAREST，BEST → TRILINEAR，FAST/GOOD/BILINEAR/GAUSSIAN → LINEAR（GSK 只有这三种）。`append_screen()` 改用 `gsk_texture_scale_node_new()`；默认 NEAREST |
 | `gtk4/display.cpp` | **缩放的落点从 snapshot 变换挪到节点 bounds**：`scale_rect()` 把每块屏的矩形按 `(p - fit/2) * scale` 预缩放，snapshot 只保留 `translate(center)` + `rotate()`。原因见下 |
-| `gtk4/menu.ui` | View 菜单新增「S_econdary Video Filter」子菜单，5 项与 GTK3 同名同 target |
-| `gtk4/main.cpp` | `app.interpolation` 字符串 action（与 GTK3 同名同 target），写回 `view_cairoFilter` 并走 `ApplyViewSettings()`；启动时把无对应菜单项的值（gaussian）归一成 nearest，再同步勾选 |
+| `gtk4/menu.ui` | View 菜单新增「S_econdary Video Filter」子菜单，6 项与 GTK3 同名同 target（含 Gaussian；Good 的助记键改为 `Go_od`，把 G 让给 Gaussian，避免同菜单重复助记） |
+| `gtk4/main.cpp` | `app.interpolation` 字符串 action（与 GTK3 同名同 target），写回 `view_cairoFilter` 并走 `ApplyViewSettings()`；启动时把超出 cairo 取值范围的数字（手改配置才会出现）归一成 nearest，再同步勾选 |
+
+**GTK3 侧改动**（与 GTK4 保持菜单一致，2026-11-28）：`gtk/menu.ui` 补 Gaussian 一项
+（助记键调整同上）；`gtk/main.cpp` 启动恢复处把钳位上界从 `CAIRO_FILTER_BILINEAR` 放宽到
+`CAIRO_FILTER_GAUSSIAN` 并补 `case CAIRO_FILTER_GAUSSIAN: string = "gaussian";`。
+GTK3 默认仍是 nearest（`config_opts.h` 的默认值 3 与 action 默认 state `"nearest"` 都没动）。
 
 **关键坑（实测出来的）**：`GskTextureScaleNode` 的滤波只在**节点自己把纹理缩放到 bounds**时生效。
 如果节点 bounds 恰好等于纹理尺寸（1:1），GSK 会按普通 `GskTextureNode` 处理、固定线性采样；
@@ -1836,13 +1847,44 @@ GTK4 沿用既有的统一窗口，把三页扩成八页。
 
 **验证**（macOS，GTK 4.24.2，`GskGLRenderer`，离屏 `gsk_renderer_render_texture()` 回读）：
 - 采样：1px 黑白棋盘帧在 300×150（scale≈0.78）下，nearest 输出 **0 个灰像素**（纯 0/255），
-  bilinear/fast 为 13400/19564 灰，best(trilinear) 数值与 bilinear 不同（走 mipmap 路径）；
+  bilinear/fast 为 13400/19564 灰，gaussian 与 bilinear 同为 13400（LINEAR 回退，且
+  `scaled_filter == GSK_SCALING_FILTER_LINEAR` 已断言），best(trilinear) 灰像素数相同但数值不同（走 mipmap）；
 - 几何回归：把旧快照实现原样复制进测试程序逐像素对照，single/horizontal/vertical(2× 整数)/
   hybrid-equal/hybrid-vertical 全部 **0 差异**；rot 90/180 + 非整数缩放时最佳对齐偏移仍是 (0,0)
   （即位置正确），只有约 2% 采样点的插值相位不同（节点 bounds 取整精度导致，视觉上是边缘半像素带）；
 - 编译：四个改动 TU 在 meson 真实参数下零新增告警；`gtk4-builder-tool validate menu.ui` 通过；
 - **未做**：没有在真实显示器上点过菜单；旋转 90° + 非整数缩放时 nearest 不是 100% 锐利
   （约 9% 像素落在边缘混合带），GTK3 的 Cairo 路径在同等条件下是全锐利的——属 GSK 侧的差异。
+
+### P13：Lua 控制台文件监视改为可移植（inotify / kqueue / 轮询）
+
+**背景**：`gtk4/tools/luaScriptConsole.cpp` 直接 `#include <sys/inotify.h>`，于是整个 GTK4
+前端在 macOS/BSD 上连链接都过不去（GTK3 的 `tools/luaScriptConsole.cpp` 同样如此）。
+
+**做法**：新增 `posix/shared/file_watcher.{h,cpp}`，两代 GTK 共用，编译期三选一：
+
+| 后端 | 选择条件 | 监视对象 | 触发判据 |
+|---|---|---|---|
+| inotify | `__has_include(<sys/inotify.h>)`（或 `__linux__`） | **目录** | `IN_CLOSE_WRITE \| IN_MOVED_TO` 且事件名等于文件名 |
+| kqueue | `__has_include(<sys/event.h>)`（或 Apple/*BSD） | **文件 vnode**，丢失后重开 | 每轮 `stat()` 比对 dev/ino/size/mtime(含纳秒)；`NOTE_DELETE/RENAME/REVOKE` 时关掉重开 |
+| 轮询 | 以上都没有，或定义了 `DESMUME_FILE_WATCHER_FORCE_POLL` | — | 500 ms 一次的同一套 `stat()` 比对 |
+
+- **为什么 kqueue 要自己 stat**：kqueue 对目录的 `NOTE_WRITE` 只在建/删条目时给，就地写入
+  不会触发；对文件 vnode 的 `NOTE_WRITE` 能触发，但编辑器"存临时文件再 rename"换掉了 inode，
+  所以两者都要：vnode 事件唤醒 + stat 判据兜住 rename/重建。
+- **一次保存会回调两次**（`NOTE_WRITE` 与 `NOTE_EXTEND` 各一次），去重放在 UI 侧：
+  `watcher_reload_idle()` 里 150 ms 内只重载一次，否则会把刚启动的脚本再 abort 一次。
+  （试过在 watcher 里插入 100 ms 沉降窗口，结果吞掉了紧随其后的另一次保存，已回退。）
+- GTK4 版原来的实现**监视的是文件而不是目录**，且要求 `ev->len > 0`，而文件监视的事件
+  `len` 恒为 0 —— 等于自动重载在 GTK4 上从来没生效过；共享实现统一按目录监视后一并修好。
+
+**验证**（macOS 27 / GTK 4.24.2）：
+- 独立测试台（`shared/file_watcher.cpp` + 一个 main）：kqueue 后端下就地写 **0 ms**、
+  temp+rename **6 ms**、删后重建 **0 ms**、`Stop()` 后写文件 **0 次回调**；
+  `-DDESMUME_FILE_WATCHER_FORCE_POLL` 再跑一遍全部通过（延迟 200–500 ms，符合轮询语义）。
+- `ninja` 全量：**GTK4 前端在 macOS 上首次完整链接成功**（`gtk4/desmume`，`--help` 正常）；
+  切换到 `-Dfrontend-gtk=gtk3` 后 GTK3 也 `242/242` 链接成功、`--help` 打印版本号。
+- 两个控制台 TU 在各自 meson 真实参数下零告警。
 
 ---
 

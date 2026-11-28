@@ -28,8 +28,8 @@
 #include <cstdio>
 #include <cstring>
 #include <unistd.h>
-#include <sys/inotify.h>
-#include <sys/select.h>
+
+#include "../../shared/file_watcher.h"
 
 #include "lua-engine.h"
 #include "../pathsettings.h"
@@ -62,28 +62,33 @@ struct LuaConsole {
 	GtkWidget *output_view;
 	GtkTextBuffer *output_buf;
 
-	gint watcher_running;
-	GThread *watcher_thread;
-	std::string watched_path;
+	gint watcher_running;   // reload allowed; cleared by stop_watcher()
+	gint64 last_reload;     // monotonic ms of the last reload (burst debounce)
+	FileWatcher watcher;    // inotify / kqueue / poll, picked at compile time
 
 	LuaConsole()
 		: uid(0), started(false), closeOnStop(false),
-		  watcher_running(FALSE), watcher_thread(nullptr) {}
+		  watcher_running(FALSE), last_reload(0) {}
 };
 
 static std::map<int, LuaConsole*> g_consoles;
 static int g_next_uid = 1;
 
 // ────────────────────────────────────────
-// File watcher (inotify — mirrors Windows FindFirstChangeNotification)
+// File watcher (inotify / kqueue / stat poll, picked at compile time — mirrors
+// Windows FindFirstChangeNotification)
 // ────────────────────────────────────────
 
-struct WatcherArgs {
-	LuaConsole  *con;
-	std::string  filename;   // absolute path of the script
-	std::string  directory;  // parent directory to watch
-	std::string  basename;   // filename portion
-};
+static gboolean watcher_reload_idle(gpointer data);
+
+// Runs on the watcher thread: only queue the reload, never touch the console.
+// The uid is what gets handed over, so a console destroyed in the meantime
+// cannot be dereferenced here.
+static void watcher_changed(void *user_data)
+{
+	g_idle_add_full(LUA_CONSOLE_IDLE_PRIORITY, watcher_reload_idle,
+	                user_data, NULL);
+}
 
 static gboolean watcher_reload_idle(gpointer data)
 {
@@ -91,57 +96,27 @@ static gboolean watcher_reload_idle(gpointer data)
 	auto it = g_consoles.find(uid);
 	if (it == g_consoles.end()) return G_SOURCE_REMOVE;
 	LuaConsole *con = it->second;
-	if (g_atomic_int_get(&con->watcher_running) && !con->filename.empty()) {
-		RequestAbortLuaScript(uid, "terminated to reload the script");
-		RunLuaScriptFile(uid, con->filename.c_str());
-	}
+	if (!g_atomic_int_get(&con->watcher_running) || con->filename.empty())
+		return G_SOURCE_REMOVE;
+
+	// One save can deliver two callbacks (kqueue reports NOTE_WRITE and
+	// NOTE_EXTEND separately).  Reloading twice would abort the script that was
+	// just started, so ignore anything within 150 ms of the previous reload.
+	gint64 now = g_get_monotonic_time() / 1000;
+	if (con->last_reload != 0 && now - con->last_reload < 150)
+		return G_SOURCE_REMOVE;
+	con->last_reload = now;
+
+	RequestAbortLuaScript(uid, "terminated to reload the script");
+	RunLuaScriptFile(uid, con->filename.c_str());
 	return G_SOURCE_REMOVE;
 }
 
-static gpointer file_watcher_thread(gpointer arg)
+static void stop_watcher(LuaConsole *con)
 {
-	WatcherArgs *wa  = static_cast<WatcherArgs*>(arg);
-	LuaConsole  *con = wa->con;
-	int          uid = con->uid;
-
-	int ifd = inotify_init();
-	if (ifd < 0) { delete wa; return nullptr; }
-
-	int wd = inotify_add_watch(ifd, wa->directory.c_str(),
-	                           IN_CLOSE_WRITE | IN_MOVED_TO);
-
-	char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-
-	while (g_atomic_int_get(&con->watcher_running)) {
-		fd_set fds;
-		FD_ZERO(&fds);
-		FD_SET(ifd, &fds);
-		struct timeval tv = {0, 500000}; // 500 ms poll, matching Windows timeout
-		int ret = select(ifd + 1, &fds, nullptr, nullptr, &tv);
-		if (!g_atomic_int_get(&con->watcher_running)) break;
-		if (ret <= 0) continue;
-
-		int len = read(ifd, buf, sizeof(buf));
-		if (len < 0) continue;
-
-		const struct inotify_event *ev;
-		for (char *p = buf; p < buf + len;
-		     p += sizeof(struct inotify_event) + ev->len) {
-			ev = reinterpret_cast<const struct inotify_event*>(p);
-			if (ev->len > 0 && wa->basename == ev->name) {
-				g_idle_add_full(LUA_CONSOLE_IDLE_PRIORITY, watcher_reload_idle, GINT_TO_POINTER(uid), NULL);
-				break;
-			}
-		}
-	}
-
-	if (wd >= 0) inotify_rm_watch(ifd, wd);
-	close(ifd);
-	delete wa;
-	return nullptr;
+	g_atomic_int_set(&con->watcher_running, FALSE);
+	con->watcher.Stop();
 }
-
-static void stop_watcher(LuaConsole *con);
 
 static void start_watcher(LuaConsole *con)
 {
@@ -153,32 +128,11 @@ static void start_watcher(LuaConsole *con)
 	// Nothing to do if this exact file is already being watched.  on_path_changed()
 	// fires on every keystroke, so restarting unconditionally would make typing a
 	// path thrash the watcher thread.
-	if (con->watcher_thread && con->watched_path == con->filename)
-		return;
+	if (con->watcher.IsWatching(con->filename)) return;
 
-	stop_watcher(con);
-
-	std::string filename  = con->filename;
-	std::string directory = filename;
-	size_t slash = directory.rfind('/');
-	if (slash != std::string::npos) directory.resize(slash);
-	else directory = ".";
-	std::string basename = filename.substr(
-		slash != std::string::npos ? slash + 1 : 0);
-
-	WatcherArgs *wa = new WatcherArgs{con, filename, directory, basename};
+	con->last_reload = 0;
 	g_atomic_int_set(&con->watcher_running, TRUE);
-	con->watcher_thread  = g_thread_new("lua-watcher", file_watcher_thread, wa);
-	con->watched_path    = filename;
-}
-
-static void stop_watcher(LuaConsole *con)
-{
-	con->watched_path.clear();
-	if (!con->watcher_thread) return;
-	g_atomic_int_set(&con->watcher_running, FALSE);
-	g_thread_join(con->watcher_thread);
-	con->watcher_thread = nullptr;
+	con->watcher.Start(con->filename, watcher_changed, GINT_TO_POINTER(con->uid));
 }
 
 // ────────────────────────────────────────

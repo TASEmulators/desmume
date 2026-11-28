@@ -14,6 +14,8 @@ desmume_src = [
   '../shared/avout_pipe_base.cpp',
   '../shared/avout_x264.cpp',
   '../shared/ctrlssdl.cpp',
+  # inotify / kqueue / stat-poll watcher, shared with GTK4 (Lua console reload).
+  '../shared/file_watcher.cpp',
   '../shared/sndsdl.cpp',
   # RAM Watch / RAM Search core, shared with the Windows and Cocoa frontends.
   '../../shared/ram_debug_core.cpp',

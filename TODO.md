@@ -3,8 +3,11 @@
 本文档以 **Windows 前端为基线**，逐项核对 macOS (Cocoa)、Linux GTK3 与 GTK4 三个前端
 缺什么，以及补上它大概要动哪里。GTK2 处于维护模式（只修 bug），不在范围内。
 
-本次为**重新核对**（截至 2026-11-26，覆盖到 `374b6a3e` 等 2026-11-25 的改动），
+本次为**重新核对**（截至 2026-11-28，覆盖到 `02ca8eaa` / `e0d271de` 等 2026-11-28 的改动），
 上一版把 GTK4 混在“GTK3”里、且遗漏了几项最近已补齐的功能，已按当前源码修正。
+2026-11-28 这一轮补齐了 GTK4 的 CPU 视频滤镜与次级采样滤镜、给两代 GTK 补上 Gaussian，
+并把 Lua 控制台的文件监视改成 inotify / kqueue / stat 轮询三选一 —— 顺带让 GTK3/GTK4 两个
+前端**都能在 macOS 上完成链接**（此前 `sys/inotify.h` 让两个前端在非 Linux 上根本链不出来）。
 
 ## 0. 口径与证据
 
@@ -26,14 +29,14 @@
 
 ## 1. 能力矩阵
 
-### 1.1 统计摘要（43 项）
+### 1.1 统计摘要（44 项）
 
 | 平台 | ☑ | ◐ | ☐ | 说明 |
 |---|---:|---:|---:|---|
-| Windows（基线） | 39 | 3 | 1 | 自身缺口只有"多显示窗口"；3 项部分：手动存档类型、独立截图工具、帧跳跃 |
-| macOS (Cocoa) | 30 | 6 | 7 | 日常功能齐全，缺口集中在开发者视图、DSM 编辑、载入策略与窗口细节 |
-| Linux GTK3 | 23 | 12 | 8 | 内存/IO/反汇编已补齐，主要缺 8 个开发者视图、DSM、ROM 生命周期与配置细节 |
-| Linux GTK4 | 21 | 11 | 11 | 迁移中的子集前端；2026-11-26 补齐设置类配置与 ROM 生命周期（ROM Info / 存档导入导出 / ADVANsCEne / 存档类型 / GPU 图层），缺录制、HUD 菜单、开发者视图与 DSM |
+| Windows（基线） | 40 | 3 | 1 | 自身缺口只有"多显示窗口"；3 项部分：手动存档类型、独立截图工具、帧跳跃 |
+| macOS (Cocoa) | 30 | 7 | 7 | 日常功能齐全，缺口集中在开发者视图、DSM 编辑、载入策略与窗口细节 |
+| Linux GTK3 | 23 | 13 | 8 | 内存/IO/反汇编已补齐，主要缺 8 个开发者视图、DSM、ROM 生命周期与配置细节 |
+| Linux GTK4 | 22 | 11 | 11 | 迁移中的子集前端；2026-11-28 补齐两种视频滤镜，缺录制、HUD 菜单、开发者视图与 DSM |
 
 - **Cocoa 与 GTK3 同时完全缺失（5 项）**：载入策略、DSM 编辑器、8 个开发者视图、
   Always On Top / Lockdown、调试日志窗口。GTK4 也同样缺这 5 项，适合先抽共享 core。
@@ -54,6 +57,13 @@
   - **GTK4 ROM 生命周期与图层（2026-11-26，P10）**：ROM Info、存档导入/导出、
     存档类型选择（`Saves 0–6`）、ADVANsCEne 数据库导入、View Layers 10 项全部落地，
     这 5 项从 `☐` 上调为 `☑`。存档类型选择像 GTK3 一样是菜单项，不在设置对话框里。
+  - **视频滤镜（2026-11-28，P11 + P12）**：GTK4 补上 CPU 放大滤镜 26 档（View > Video Filter，
+    含 GTK3 漏掉的 6xBRZ）与线程数设置；两代 GTK 的"次级采样滤镜"补齐 Gaussian（各 6 档，
+    GTK3 原来菜单里没有这一项、且启动时会把 gaussian 判成非法值改回 nearest）。
+    "视频滤镜"这一行此前没进矩阵，本次单列。
+  - **Lua 控制台文件监视（2026-11-28）**：新增 `posix/shared/file_watcher.{h,cpp}`，
+    编译期在 inotify（`sys/inotify.h`）/ kqueue（`sys/event.h`）/ 500 ms stat 轮询之间三选一，
+    两代 GTK 共用；顺带修掉 GTK4 版本误监视文件而非目录（改名保存不触发重载）的老问题。
 
 ### 1.2 矩阵
 
@@ -81,7 +91,7 @@
 | GPU 图层开关 | ☑ 含主/子 GPU | ☑ | ◐ 缺主/子 GPU 总开关 | ☑ 10 项，主/子各 5 | GTK4 View > View Layers；状态随会话，不写 config |
 | RAM Watch / RAM Search | ☑ | ☑ | ☑ | ☑ | 已共享 `shared/ram*_core` |
 | GDB stub | ☑ 命令行 | ☑ 控制面板 | ☑ 命令行 | ☑ 命令行 | Cocoa 控制面板是反向优势 |
-| Lua 脚本控制台 | ☑ | ☑ | ☑ | ☑ | |
+| Lua 脚本控制台 | ☑ | ☑ | ☑ | ☑ | 文件变更监视走共享 `posix/shared/file_watcher`：inotify / kqueue / stat 轮询，编译期选择 |
 | HUD：FPS / 输入 / 图形输入 / 帧 / 延迟 / RTC / 麦克风 | ☑ | ◐ 无"图形输入" | ☑ | ◐ 有 config 项无 UI | GTK4 `config_opts.h:50-57` 有 7 项开关但菜单无入口 |
 | HUD 字体、编辑模式 | ☑ 字体+编辑 | ◐ 设置窗 | ◐ 编辑/重置，无字体 | ☐ | |
 | 帧跳 0–9 + 限速 | ☑ | ☑ 档位不同 | ☑ | ☑ | |
@@ -100,6 +110,8 @@
 | 屏幕比例 / 垂直居中 / 间距颜色 / 拖动改间距 | ☑ | ◐ 只有间距百分比 | ◐ 只有 px 间距 | ◐ 只有间距开关 | |
 | 全屏选项（强制窗口化、显示菜单、自动隐藏光标） | ☑ | ◐ | ◐ | ◐ | 三端只有全屏切换 |
 | 整数倍缩放 / 保持宽高比 | ☑ | ◐ | ◐ | ◐ | |
+| 视频滤镜：CPU 放大滤镜（`filter/` 26 档） | ☑ 26 档 | ◐ 21 档（Video Pixel Scaler，缺 Bilinear 与 4 个 1.5X） | ◐ 25 档（缺 6xBRZ） | ☑ 26 档 | GTK4 2026-11-28 补齐；含滤镜线程数（Windows 与 GTK3/GTK4 均有，0 = 同步） |
+| 视频滤镜：次级采样滤镜（帧贴到窗口时的采样方式） | — | — | ☑ 6 档 | ☑ 6 档 | GTK 独有（Cairo filter / GSK scaling filter）；Fast/Nearest/Good/Bilinear/Gaussian/Best，默认 nearest |
 | 多个显示窗口 | ☐ | ☑ | ☐ | ☐ | 反向差异 |
 | 调试日志窗口（`printlog`） | ☑ | ☐ NSLog | ☐ stdout | ☐ stdout | 建议不追平 |
 
@@ -219,6 +231,10 @@ GTK3 近期补得很快：RAM Watch/Search、金手指重写、FFmpeg 录制、�
 
 #### P2 — 截图与显示
 
+- ☑ 视频滤镜：主滤镜 25 档（`app.pri-interpolation`，**缺 6xBRZ**，`Modify_PriInterpolation()`
+  也没有 `"6xbrz"` 分支）；次级采样滤镜 6 档（2026-11-28 补上 Gaussian，并修掉启动钳位
+  `> CAIRO_FILTER_BILINEAR` 把 gaussian 判非法、以及同一 switch 缺 GAUSSIAN 分支导致
+  action state 被写成 `"flash-4m"` 的两个 bug）
 - ◐ 截图：格式与目录已在 Path settings 可设，文件名支持 `%f/%r/%t` + strftime；
   仍缺独立的"另存为"对话框
 - ☐ Always On Top、Lockdown
@@ -239,12 +255,20 @@ GTK4 **不是 GTK3 的换皮**：`gtk4/` 有独立的 `main.cpp`、`configdialog
 - **已具备**：Open/最近列表、Close ROM、ROM Info、存档导入/导出、存档类型 `Saves 0–6`、
   ADVANsCEne 导入、即时存档、Frame advance/帧跳/限速、全屏、
   Layout/Rotation/Screen Gap、View Layers（主/子各 5 项）、WebGPU 呈现与 GPU 滤镜、
+  **CPU 视频滤镜 26 档（View > Video Filter）+ 滤镜线程数、次级采样滤镜 6 档**、
   IO 寄存器、RAM Watch/Search、Cheat list、Memory Viewer、Disassembler、
   电影播放/录制/停止（含元数据）、Lua 控制台、
   **统一设置窗的 8 页**（Emulation / Graphic / Sound / Firmware / Slots / Wi-Fi /
   Microphone / Paths，含 GTK3 的全部设置项）、截图格式/目录/文件名模板。
 - **相对 GTK3 的主要缺口**：视频/音频录制、热键自定义、Turbo、HUD 菜单、
   8 个开发者视图、DSM 编辑器。
+- **视频滤镜（2026-11-28，P11 + P12）**：CPU 滤镜接回 `present_current_frame()`（None 时仍是
+  零拷贝直写池化缓冲），26 档比 GTK3 多一个 6xBRZ；次级采样滤镜用 `GskTextureScaleNode`
+  的 `GskScalingFilter` 实现，注意该滤波只在**节点自身缩放**时生效（缩放必须做进节点 bounds，
+  放到祖先变换里会被 GSK 忽略）。Gaussian 在 GSK 没有对应采样器，按 LINEAR 处理。
+- **构建状态（2026-11-28）**：Lua 控制台不再硬依赖 `sys/inotify.h` 之后，GTK4 与 GTK3
+  两个前端在 macOS（GTK 4.24.2 / GTK 3.24.52）上**都能完整 `ninja` 链接**，产物 `--help`
+  正常；此前它们在非 Linux 上根本无法链接。
 - **ROM 生命周期与图层（2026-11-26，P10）**：`emulation.{h,cpp}` 新增
   `desmume_emu_rom_info()`（九行键值对）、`import_backup` / `export_backup`、
   `set_save_type` / `get_save_type`、`import_advanscene()`、`set_layer_enabled` /
@@ -349,6 +373,24 @@ Cocoa 9 类、GTK3 10 类）、`shared/disassembly_core.cpp`、`shared/movie_inf
   ADVANsCEne XML → `.ddb` 的导入（1 条记录，落在 `~/.config/desmume/desmume.ddb`）。
   **对话框本身仍未在真实显示器上打开过**：ROM Info 的九行内容、导入/导出对话框的
   暂停→恢复、`Saves` 菜单的单选标记、图层开关的实际画面裁剪只有静态核对。
+- **2026-11-28 的视频滤镜与文件监视**：
+  - GTK4：`ninja`（macOS 27 / GTK 4.24.2，`GskGLRenderer`）**完整链接成功**，产物 `--help` 正常；
+    这是该前端第一次在非 Linux 上链出来（此前卡在 `sys/inotify.h`）。
+  - 滤镜：GTK4 的桥接层用无 ROM 探针驱动 `present_current_frame()` 验证 26 档的尺寸放大
+    （None 256×384、HQ2x 512×768、Nearest 1.5x 384×576、6xBRZ 1536×2304）；
+    GSK 采样用离屏 `gsk_renderer_render_texture()` 回读 1px 棋盘验证
+    （nearest 0 个灰像素、linear/gaussian 13400、trilinear 走 mipmap）；
+    次级滤镜的快照重构与旧实现逐像素对照，只有插值相位差异、最佳对齐偏移仍为 (0,0)。
+  - 文件监视：`posix/shared/file_watcher` 的独立测试台在 macOS 上跑 kqueue 后端
+    （就地写 0 ms、temp+rename 6 ms、删后重建 0 ms、Stop 后不再回调），
+    用 `-DDESMUME_FILE_WATCHER_FORCE_POLL` 强制轮询后端再跑一遍全部通过；
+    GTK3/GTK4 两个控制台 TU 在各自 meson 真实参数下编译通过。
+  - **GTK3 也随之能在 macOS 上完整链接**：`/tmp/gtk3build` 的 `ninja` 跑到
+    `242/242 Linking target gtk/desmume` 成功，产物 `--help` 正常（打印 `DeSmuME 0.9.14
+    git#0 ARM64-JIT NEON-A64`）。此前它同样卡在 `sys/inotify.h`。
+  - **仍未做**：GTK4 的菜单与设置页没有在真实显示器上点过（本机可用离屏 GSK 渲染，
+    但没有人工点选）；两个前端的完整运行（开 ROM、开 Lua 控制台改文件）也未在 macOS 上跑过，
+    只做了链接 + `--help` 冒烟。
 - Cocoa 侧没有编译验证（需要 macOS + Xcode）。
 - GTK2 按维护模式处理，未纳入对比；它的功能集是 GTK3 的子集减去近期新增项。
 - "缺失"以入口/实现的存在性判断。若某项在别处以非常规路径存在（例如只由 Lua API 暴露），
