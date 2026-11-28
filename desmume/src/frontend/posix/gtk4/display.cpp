@@ -15,16 +15,31 @@
 	NDS_setTouchPos() and the HUD editor.
 
 	The frame buffer itself is produced by the emulation layer as a pooled,
-	opaque BGRA8888 GBytes. The widget wraps two zero-copy GdkMemoryTexture
-	views over it and lets GSK do the scaling on the GPU, so no per-frame
-	memcpy or alpha fixup happens here (the GTK3 Cairo path also draws
-	straight from the filter buffer).
+	opaque BGRA8888 GBytes. GTK4's Wayland/X11 native presenters can upload it
+	directly to WebGPU; other backends wrap it in two zero-copy GdkMemoryTexture
+	views and let GSK scale it. Neither path needs a CPU memcpy or alpha fixup.
 */
 
 #include "display.h"
 #include "../shared/wgpu_present_layout.h"
+#include "../shared/wgpu_display_linux.h"
+#include "emulation.h"
 
+#include <math.h>
 #include <string.h>
+
+#if defined(HAVE_GTK4_WAYLAND)
+#include <gdk/wayland/gdkwayland.h>
+#endif
+#if defined(HAVE_GTK4_X11)
+#include <gdk/x11/gdkx.h>
+#endif
+
+#if defined(ENABLE_WGPU) && \
+	(defined(HAVE_GTK4_WAYLAND) || \
+	 (defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE)))
+#define DESMUME_GTK4_WGPU_NATIVE 1
+#endif
 
 #define DESMUME_PI 3.14159265358979323846
 #define DESMUME_NDS_W 256.0
@@ -164,6 +179,24 @@ struct _DesmumeDisplay
 	gint64 last_present_us;
 	gboolean inactive;
 	gboolean active_signal_connected;
+
+	WGPULinuxDisplay *wgpu_display;
+	gboolean wgpu_overlay;
+	gboolean wgpu_overlay_x11;
+	gboolean wgpu_overlay_failed;
+	guint32 wgpu_backend;
+	void *wgpu_native_display;
+	void *wgpu_parent_surface;
+	unsigned long wgpu_parent_window;
+
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+	guint mapped_popovers;
+	guint popover_map_signal;
+	guint popover_unmap_signal;
+	gulong popover_map_hook;
+	gulong popover_unmap_hook;
+	gboolean popover_hooks_ready;
+#endif
 
 	/* Set by the key-event handler when the emulation bridge consumed the
 	 * key.  Signals cannot return a value through g_signal_emit(), so the
@@ -345,6 +378,11 @@ static void
 desmume_display_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 {
 	DesmumeDisplay *self = DESMUME_DISPLAY(widget);
+	if (self->wgpu_overlay)
+	{
+		return;
+	}
+
 	const int width = gtk_widget_get_width(widget);
 	const int height = gtk_widget_get_height(widget);
 	const GdkRGBA black = { 0.0, 0.0, 0.0, 1.0 };
@@ -487,6 +525,420 @@ should_present(DesmumeDisplay *self)
 	return TRUE;
 }
 
+static int
+round_pixel(double value)
+{
+	return (int)lround(value);
+}
+
+static gboolean
+transform_layout_rect(const Geometry *g, const WGPUPresentLayoutRect *rect,
+                     int width, int height, int scale,
+                     WGPUPresentRect *out)
+{
+	WGPUPresentLayoutRect scaled = *rect;
+	WGPUPresentLayoutScaleRect(*g, &scaled);
+
+	const double center_x = width / 2.0;
+	const double center_y = height / 2.0;
+	const double radians = (double)g->rotation * DESMUME_PI / 180.0;
+	const double cosine = cos(radians);
+	const double sine = sin(radians);
+	const double xs[4] = { scaled.x, scaled.x + scaled.w,
+	                       scaled.x + scaled.w, scaled.x };
+	const double ys[4] = { scaled.y, scaled.y,
+	                       scaled.y + scaled.h, scaled.y + scaled.h };
+	double left = 0.0, top = 0.0, right = 0.0, bottom = 0.0;
+
+	for (int i = 0; i < 4; ++i)
+	{
+		const double x = (center_x + xs[i] * cosine - ys[i] * sine) * scale;
+		const double y = (center_y + xs[i] * sine + ys[i] * cosine) * scale;
+		if (i == 0)
+		{
+			left = right = x;
+			top = bottom = y;
+		}
+		else
+		{
+			if (x < left) left = x;
+			if (x > right) right = x;
+			if (y < top) top = y;
+			if (y > bottom) bottom = y;
+		}
+	}
+
+	out->left = round_pixel(left);
+	out->top = round_pixel(top);
+	out->right = round_pixel(right);
+	out->bottom = round_pixel(bottom);
+	return (out->right > out->left) && (out->bottom > out->top);
+}
+
+#if defined(DESMUME_GTK4_WGPU_NATIVE)
+static gboolean
+get_overlay_position(DesmumeDisplay *self, int *x, int *y)
+{
+	GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(self));
+	if ((root == NULL) || !GTK_IS_NATIVE(root))
+	{
+		return FALSE;
+	}
+
+	graphene_point_t origin = GRAPHENE_POINT_INIT(0.0f, 0.0f);
+	graphene_point_t position;
+	if (!gtk_widget_compute_point(GTK_WIDGET(self), GTK_WIDGET(root),
+	                              &origin, &position))
+	{
+		return FALSE;
+	}
+
+	*x = (int)floor(position.x + 0.5f);
+	*y = (int)floor(position.y + 0.5f);
+	return TRUE;
+}
+
+#if defined(HAVE_GTK4_WAYLAND)
+static gboolean
+begin_wayland_overlay(DesmumeDisplay *self)
+{
+	GtkWidget *widget = GTK_WIDGET(self);
+	GdkDisplay *display = gtk_widget_get_display(widget);
+	GtkRoot *root = gtk_widget_get_root(widget);
+	int x = 0;
+	int y = 0;
+
+	if ((display == NULL) || !GDK_IS_WAYLAND_DISPLAY(display) ||
+	    (root == NULL) || !GTK_IS_NATIVE(root) ||
+	    !get_overlay_position(self, &x, &y))
+	{
+		return FALSE;
+	}
+
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(root));
+	if (surface == NULL)
+	{
+		return FALSE;
+	}
+
+	const guint32 backend = desmume_emu_get_presentation_backend();
+	if (!self->wgpu_display->beginWayland(
+	        gdk_wayland_display_get_wl_display(display),
+	        gdk_wayland_surface_get_wl_surface(surface), x, y, backend))
+	{
+		return FALSE;
+	}
+
+	self->wgpu_backend = backend;
+	self->wgpu_native_display = gdk_wayland_display_get_wl_display(display);
+	self->wgpu_parent_surface = gdk_wayland_surface_get_wl_surface(surface);
+	self->wgpu_parent_window = 0;
+	self->wgpu_overlay = TRUE;
+	self->wgpu_overlay_x11 = FALSE;
+	self->wgpu_overlay_failed = FALSE;
+	desmume_emu_set_native_gpu_filter_presenter(TRUE);
+	return TRUE;
+}
+#endif
+
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+static gboolean
+begin_x11_overlay(DesmumeDisplay *self)
+{
+	GtkWidget *widget = GTK_WIDGET(self);
+	GdkDisplay *display = gtk_widget_get_display(widget);
+	GtkRoot *root = gtk_widget_get_root(widget);
+	int x = 0;
+	int y = 0;
+
+	if ((display == NULL) || !GDK_IS_X11_DISPLAY(display) ||
+	    (root == NULL) || !GTK_IS_NATIVE(root) ||
+	    !self->popover_hooks_ready ||
+	    !get_overlay_position(self, &x, &y))
+	{
+		return FALSE;
+	}
+
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(root));
+	if (surface == NULL)
+	{
+		return FALSE;
+	}
+
+	const int scale = MAX(1, gtk_widget_get_scale_factor(widget));
+	Display *xdisplay = gdk_x11_display_get_xdisplay(display);
+	const unsigned long parent = (unsigned long)gdk_x11_surface_get_xid(surface);
+	if (!self->wgpu_display->beginX11Child(
+	        xdisplay, parent, x * scale, y * scale,
+	        desmume_emu_get_presentation_backend()))
+	{
+		return FALSE;
+	}
+
+	self->wgpu_backend = desmume_emu_get_presentation_backend();
+	self->wgpu_native_display = xdisplay;
+	self->wgpu_parent_surface = NULL;
+	self->wgpu_parent_window = parent;
+	self->wgpu_overlay = TRUE;
+	self->wgpu_overlay_x11 = TRUE;
+	self->wgpu_overlay_failed = FALSE;
+	self->wgpu_display->setVisible(self->mapped_popovers == 0);
+	desmume_emu_set_native_gpu_filter_presenter(TRUE);
+	return TRUE;
+}
+#endif
+
+static void
+end_native_overlay(DesmumeDisplay *self, gboolean disable_for_map,
+                  gboolean restore_filter)
+{
+	if (self->wgpu_display != NULL)
+	{
+		self->wgpu_display->kill();
+	}
+	if (self->wgpu_overlay)
+	{
+		self->wgpu_overlay = FALSE;
+		self->wgpu_overlay_x11 = FALSE;
+		if (restore_filter)
+		{
+			desmume_emu_set_native_gpu_filter_presenter(FALSE);
+		}
+	}
+	self->wgpu_native_display = NULL;
+	self->wgpu_parent_surface = NULL;
+	self->wgpu_parent_window = 0;
+	if (disable_for_map)
+	{
+		self->wgpu_overlay_failed = TRUE;
+	}
+}
+
+static gboolean
+update_native_overlay(DesmumeDisplay *self, int width, int height,
+                      WGPUPresentLayoutMetrics *metrics, int *scale)
+{
+	const char *presentation = g_getenv("DESMUME_GTK4_PRESENTATION");
+	if ((presentation != NULL) &&
+	    (g_ascii_strcasecmp(presentation, "offscreen") == 0))
+	{
+		if (self->wgpu_overlay)
+		{
+			end_native_overlay(self, TRUE, TRUE);
+		}
+		self->wgpu_overlay_failed = TRUE;
+		return FALSE;
+	}
+
+	if (self->wgpu_overlay_failed)
+	{
+		return FALSE;
+	}
+	if ((width <= 0) || (height <= 0))
+	{
+		if (self->wgpu_overlay)
+		{
+			end_native_overlay(self, FALSE, TRUE);
+		}
+		return FALSE;
+	}
+
+	GtkWidget *widget = GTK_WIDGET(self);
+	GdkDisplay *display = gtk_widget_get_display(widget);
+	GtkRoot *root = gtk_widget_get_root(widget);
+	GdkSurface *surface = (root != NULL && GTK_IS_NATIVE(root))
+	                    ? gtk_native_get_surface(GTK_NATIVE(root)) : NULL;
+	if ((display == NULL) || (root == NULL) || (surface == NULL))
+	{
+		if (self->wgpu_overlay)
+		{
+			end_native_overlay(self, TRUE, TRUE);
+		}
+		return FALSE;
+	}
+
+	gboolean wayland = FALSE;
+	gboolean x11 = FALSE;
+	void *native_display = NULL;
+	void *parent_surface = NULL;
+	unsigned long parent_window = 0;
+#if defined(HAVE_GTK4_WAYLAND)
+	if (GDK_IS_WAYLAND_DISPLAY(display))
+	{
+		wayland = TRUE;
+		native_display = gdk_wayland_display_get_wl_display(display);
+		parent_surface = gdk_wayland_surface_get_wl_surface(surface);
+	}
+#endif
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+	if (GDK_IS_X11_DISPLAY(display))
+	{
+		x11 = TRUE;
+		native_display = gdk_x11_display_get_xdisplay(display);
+		parent_window = (unsigned long)gdk_x11_surface_get_xid(surface);
+	}
+#endif
+
+	if (!wayland && !x11)
+	{
+		if (self->wgpu_overlay)
+		{
+			end_native_overlay(self, TRUE, TRUE);
+		}
+		return FALSE;
+	}
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+	if (x11 && !self->popover_hooks_ready)
+	{
+		self->wgpu_overlay_failed = TRUE;
+		return FALSE;
+	}
+#endif
+
+	const guint32 backend = desmume_emu_get_presentation_backend();
+	if (self->wgpu_overlay &&
+	    ((backend != self->wgpu_backend) ||
+	     (x11 != self->wgpu_overlay_x11) ||
+	     (native_display != self->wgpu_native_display) ||
+	     (parent_surface != self->wgpu_parent_surface) ||
+	     (parent_window != self->wgpu_parent_window)))
+	{
+		end_native_overlay(self, FALSE, FALSE);
+	}
+
+	if (!self->wgpu_overlay)
+	{
+		gboolean started = FALSE;
+#if defined(HAVE_GTK4_WAYLAND)
+		if (wayland)
+		{
+			started = begin_wayland_overlay(self);
+		}
+#endif
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+		if (x11)
+		{
+			started = begin_x11_overlay(self);
+		}
+#endif
+		if (!started)
+		{
+			desmume_emu_set_native_gpu_filter_presenter(FALSE);
+			self->wgpu_overlay_failed = TRUE;
+			g_printerr("GTK4: native WebGPU overlay unavailable; using GSK presentation\n");
+			return FALSE;
+		}
+	}
+
+	int x = 0;
+	int y = 0;
+	if (!get_overlay_position(self, &x, &y))
+	{
+		end_native_overlay(self, TRUE, TRUE);
+		g_printerr("GTK4: could not locate native overlay; using GSK presentation\n");
+		return FALSE;
+	}
+
+	*scale = MAX(1, gtk_widget_get_scale_factor(widget));
+	self->wgpu_display->setClientSize(width * *scale, height * *scale, *scale);
+	self->wgpu_display->setClientPosition(
+		x11 ? x * *scale : x, x11 ? y * *scale : y);
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+	if (x11)
+	{
+		self->wgpu_display->setVisible(self->mapped_popovers == 0);
+	}
+#endif
+
+	const WGPUPresentLayoutInput input =
+		layout_input(self, width, height);
+	WGPUPresentLayoutCompute(input, metrics);
+	return TRUE;
+}
+
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+static gboolean
+popover_map_hook(GSignalInvocationHint *, guint n_values,
+                 const GValue *values, gpointer user_data)
+{
+	if (n_values == 0)
+	{
+		return TRUE;
+	}
+
+	DesmumeDisplay *self = DESMUME_DISPLAY(user_data);
+	GtkWidget *widget = GTK_WIDGET(g_value_get_object(&values[0]));
+	if (!GTK_IS_POPOVER(widget) ||
+	    (gtk_widget_get_root(widget) != gtk_widget_get_root(GTK_WIDGET(self))))
+	{
+		return TRUE;
+	}
+
+	if (self->mapped_popovers < G_MAXUINT)
+	{
+		self->mapped_popovers++;
+	}
+	if (self->wgpu_overlay && self->wgpu_overlay_x11)
+	{
+		self->wgpu_display->setVisible(FALSE);
+	}
+	return TRUE;
+}
+
+static gboolean
+popover_unmap_hook(GSignalInvocationHint *, guint n_values,
+                   const GValue *values, gpointer user_data)
+{
+	if (n_values == 0)
+	{
+		return TRUE;
+	}
+
+	DesmumeDisplay *self = DESMUME_DISPLAY(user_data);
+	GtkWidget *widget = GTK_WIDGET(g_value_get_object(&values[0]));
+	if (!GTK_IS_POPOVER(widget) ||
+	    (gtk_widget_get_root(widget) != gtk_widget_get_root(GTK_WIDGET(self))))
+	{
+		return TRUE;
+	}
+
+	if (self->mapped_popovers > 0)
+	{
+		self->mapped_popovers--;
+	}
+	if (self->wgpu_overlay && self->wgpu_overlay_x11)
+	{
+		self->wgpu_display->setVisible(self->mapped_popovers == 0);
+	}
+	return TRUE;
+}
+#endif
+
+static void
+on_display_map(GtkWidget *widget, gpointer user_data)
+{
+	(void)user_data;
+	DesmumeDisplay *self = DESMUME_DISPLAY(widget);
+	self->wgpu_overlay_failed = FALSE;
+
+	WGPUPresentLayoutMetrics metrics;
+	int scale = 1;
+	update_native_overlay(self, gtk_widget_get_width(widget),
+	                      gtk_widget_get_height(widget), &metrics, &scale);
+}
+
+static void
+on_display_unmap(GtkWidget *widget, gpointer user_data)
+{
+	(void)user_data;
+	DesmumeDisplay *self = DESMUME_DISPLAY(widget);
+	/* The native parent surface is unmapped together with the widget. Keep the
+	 * WGPU device alive across temporary unmaps; destroy it on surface change
+	 * or widget disposal instead of during GTK renderer teardown. */
+	self->wgpu_overlay_failed = FALSE;
+}
+#endif
+
 void
 desmume_display_push_frame(DesmumeDisplay *self, GBytes *frame,
                            int width, int height)
@@ -495,6 +947,8 @@ desmume_display_push_frame(DesmumeDisplay *self, GBytes *frame,
 	g_return_if_fail(frame != NULL);
 	g_return_if_fail(width > 0 && height >= 2 && (height % 2) == 0);
 	g_return_if_fail(g_bytes_get_size(frame) >= (gsize)width * height * 4);
+	self->frame_w = width;
+	self->frame_h = height / 2;
 
 	/* §6.2: an unmapped window needs no texture upload or redraw; emulation
 	 * continues independently of presentation.  An unfocused toplevel is
@@ -505,6 +959,87 @@ desmume_display_push_frame(DesmumeDisplay *self, GBytes *frame,
 		g_bytes_unref(frame);
 		return;
 	}
+
+#if defined(DESMUME_GTK4_WGPU_NATIVE)
+	if (self->wgpu_display != NULL)
+	{
+		WGPUPresentLayoutMetrics metrics;
+		int scale = 1;
+		if (update_native_overlay(self, gtk_widget_get_width(GTK_WIDGET(self)),
+		                          gtk_widget_get_height(GTK_WIDGET(self)),
+		                          &metrics, &scale))
+		{
+			const int screen_h = height / 2;
+			WGPUPresentRect src_rects[2] =
+			{
+				{ 0, 0, width, screen_h },
+				{ 0, screen_h, width, height }
+			};
+			WGPUPresentRect dst_rects[2];
+			const gboolean swap_order =
+				(metrics.rotation == 90) || (metrics.rotation == 180);
+			gboolean rects_valid = TRUE;
+
+			for (int i = 0; i < 2; ++i)
+			{
+				const gboolean bottom = swap_order ? (i == 0) : (i == 1);
+				WGPUPresentLayoutRect rect;
+				if (!WGPUPresentLayoutScreenRect(
+				        layout_input(self, width, screen_h), metrics, bottom, &rect))
+				{
+					dst_rects[i] = { 0, 0, 0, 0 };
+					continue;
+				}
+				if (!transform_layout_rect(&metrics, &rect,
+				                           gtk_widget_get_width(GTK_WIDGET(self)),
+				                           gtk_widget_get_height(GTK_WIDGET(self)),
+				                           scale, &dst_rects[i]))
+				{
+					rects_valid = FALSE;
+				}
+			}
+
+			WGPUPresentLayoutRect local_gap =
+			{
+				metrics.hybrid ? frame_width(self) * metrics.hs : 0.0,
+				frame_height(self),
+				frame_width(self),
+				metrics.gap
+			};
+			WGPUPresentRect gap_rect;
+			const gboolean has_gap = (metrics.gap > 0.0) &&
+				transform_layout_rect(&metrics, &local_gap,
+				                     gtk_widget_get_width(GTK_WIDGET(self)),
+				                     gtk_widget_get_height(GTK_WIDGET(self)),
+				                     scale, &gap_rect);
+
+			self->wgpu_display->setUpscaler(desmume_emu_get_gpu_filter());
+			const guchar *pixels = (const guchar *)g_bytes_get_data(frame, NULL);
+			const gboolean profile_present = desmume_emu_profile_enabled();
+			const gint64 present_start =
+				profile_present ? g_get_monotonic_time() : 0;
+			const gboolean presented = rects_valid &&
+				self->wgpu_display->present(
+					(const u32 *)pixels, width, height, src_rects, dst_rects,
+					has_gap ? &gap_rect : NULL, metrics.rotation,
+					0x004D4D4D);
+
+			if (presented)
+			{
+				if (profile_present)
+				{
+					desmume_emu_profile_native_present(
+						g_get_monotonic_time() - present_start);
+				}
+				g_bytes_unref(frame);
+				return;
+			}
+
+			end_native_overlay(self, TRUE, TRUE);
+			g_printerr("GTK4: native WebGPU frame presentation failed; using GSK presentation\n");
+		}
+	}
+#endif
 
 	/* §6.3: time the upload path (two zero-copy GBytes views and two
 	 * GdkMemoryTextures) on presented frames only.  The color conversion and
@@ -883,6 +1418,23 @@ desmume_display_dispose(GObject *object)
 {
 	DesmumeDisplay *self = DESMUME_DISPLAY(object);
 
+#if defined(DESMUME_GTK4_WGPU_NATIVE)
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+	if (self->popover_map_hook != 0)
+	{
+		g_signal_remove_emission_hook(self->popover_map_signal, self->popover_map_hook);
+		self->popover_map_hook = 0;
+	}
+	if (self->popover_unmap_hook != 0)
+	{
+		g_signal_remove_emission_hook(self->popover_unmap_signal, self->popover_unmap_hook);
+		self->popover_unmap_hook = 0;
+	}
+#endif
+	end_native_overlay(self, FALSE, FALSE);
+#endif
+	delete self->wgpu_display;
+	self->wgpu_display = NULL;
 	g_clear_object(&self->tex_top);
 	g_clear_object(&self->tex_bottom);
 
@@ -930,12 +1482,58 @@ desmume_display_set_key_handled(DesmumeDisplay *self, gboolean handled)
 static void
 desmume_display_init(DesmumeDisplay *self)
 {
+#if defined(DESMUME_GTK4_WGPU_NATIVE)
+	self->wgpu_display = new WGPULinuxDisplay();
+#else
+	self->wgpu_display = NULL;
+#endif
+	self->wgpu_overlay = FALSE;
+	self->wgpu_overlay_x11 = FALSE;
+	self->wgpu_overlay_failed = FALSE;
+	self->wgpu_backend = 0;
+	self->wgpu_native_display = NULL;
+	self->wgpu_parent_surface = NULL;
+	self->wgpu_parent_window = 0;
 	self->layout = DESMUME_LAYOUT_VERTICAL;
 	self->hybrid_scale = -1.0; /* auto, matching GTK3's draw_params */
 	/* GTK3 defaults to CAIRO_FILTER_NEAREST (config default is 3 as well). */
 	self->secondary_filter = CAIRO_FILTER_NEAREST;
 	self->scaled_filter = scaling_filter_for_cairo(self->secondary_filter);
 	self->gpu_filter_active = FALSE;
+
+#if defined(DESMUME_GTK4_WGPU_NATIVE)
+	g_signal_connect(self, "map", G_CALLBACK(on_display_map), NULL);
+	g_signal_connect(self, "unmap", G_CALLBACK(on_display_unmap), NULL);
+#endif
+#if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
+	self->popover_map_signal = g_signal_lookup("map", GTK_TYPE_WIDGET);
+	self->popover_unmap_signal = g_signal_lookup("unmap", GTK_TYPE_WIDGET);
+	if ((self->popover_map_signal != 0) && (self->popover_unmap_signal != 0))
+	{
+		self->popover_map_hook = g_signal_add_emission_hook(
+			self->popover_map_signal, 0, popover_map_hook, self, NULL);
+		self->popover_unmap_hook = g_signal_add_emission_hook(
+			self->popover_unmap_signal, 0, popover_unmap_hook, self, NULL);
+	}
+	self->popover_hooks_ready = (self->popover_map_hook != 0) &&
+	                            (self->popover_unmap_hook != 0);
+	if (!self->popover_hooks_ready)
+	{
+		if (self->popover_map_hook != 0)
+		{
+			g_signal_remove_emission_hook(self->popover_map_signal,
+			                              self->popover_map_hook);
+			self->popover_map_hook = 0;
+		}
+		if (self->popover_unmap_hook != 0)
+		{
+			g_signal_remove_emission_hook(self->popover_unmap_signal,
+			                              self->popover_unmap_hook);
+			self->popover_unmap_hook = 0;
+		}
+		g_printerr("GTK4: could not monitor popovers; X11 WebGPU overlay disabled\n");
+	}
+#endif
 
 	gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
 	gtk_widget_add_css_class(GTK_WIDGET(self), "desmume-display");

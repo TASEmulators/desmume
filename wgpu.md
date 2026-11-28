@@ -14,7 +14,8 @@ GTK 4.24.2 / wgpu-native（`3rdparty/wgpu/webgpu.h`）。
    （Win32 HWND / Xlib / XCB / Wayland / MetalLayer / AndroidNativeWindow），
    而其中 3 种我们已经写好了适配器。
 2. **真正的缺口只有一个：GTK4。** Windows、GTK3（X11 与 Wayland）、macOS(Cocoa) 都已经在
-   "零回读"这一档上；只有 GTK4 走 `presentOffscreen()` → 回读 → `GdkMemoryTexture` → GSK 采样。
+   "零回读"这一档上；GTK4/Wayland 与 GTK4/X11 的 native overlay 首版均已接通、待 compositor
+   验收；overlay 不可用或被强制关闭时仍走 `presentOffscreen()` → 回读 → GSK 采样。
 3. **"完全零拷贝"（连 CPU→GPU 上传都省掉）做不到**，因为核心是软件光栅化器，帧天生在
    CPU 内存里。可达到的上限是"每帧一次上传 + GPU 内绘制 + 合成器零拷贝"。
 4. 工作量集中在 GTK4 的两个 host 适配器（Wayland 子 surface / X11 子窗口）+ 一套统一的
@@ -26,8 +27,8 @@ GTK 4.24.2 / wgpu-native（`3rdparty/wgpu/webgpu.h`）。
 
 | 级别 | 每帧数据流 | 端到端拷贝次数 | 谁在这一档 |
 |---|---|---|---|
-| **L0** | GPU 渲染 → 回读 CPU → 再上传成纹理 → 采样上屏 | 3~4 次 + 一次同步等待 | **GTK4**（仅此一处） |
-| **L1** | CPU→GPU 1 次上传 → GPU 内滤镜/绘制 → 合成器直接呈现 | 1 次（核心帧上传） | Windows、GTK3 X11、GTK3 Wayland、macOS |
+| **L0** | GPU 渲染 → 回读 CPU → 再上传成纹理 → 采样上屏 | 3~4 次 + 一次同步等待 | GTK4/X11 回退、GTK4 Wayland 回退 |
+| **L1** | CPU→GPU 1 次上传 → GPU 内滤镜/绘制 → 合成器直接呈现 | 1 次（核心帧上传） | Windows、GTK3 X11/Wayland、GTK4 Wayland/X11（首版待验收）、macOS |
 | **L2** | 核心帧本身就在显存里，全程无 CPU 参与 | 0 | 无人（需核心有 GPU 渲染后端） |
 
 L2 在当前架构下不可达：DeSmuME 的 2D 合成器与软件光栅化器都在 CPU，唯一的 GPU 渲染器
@@ -48,7 +49,7 @@ GPU 后端，否则"零拷贝"的准确含义就是 **L1**。
 ①是核心数据格式决定的（帧在 CPU 里、且是 16bpp 555），②是"必须把像素交给 GPU"的代价，
 ③④才是呈现。**L1 的关键特征是"没有 ③ 之后再把像素搬回 CPU"。**
 
-### 1.2 L0 的账（GTK4 现状）
+### 1.2 L0 的账（GTK4 offscreen 回退路径）
 
 ```
 核心帧(BGRA, CPU) → writeTexture → videoTex → 滤镜链 → offscreenTex
@@ -62,8 +63,9 @@ GPU 后端，否则"零拷贝"的准确含义就是 **L1**。
 - `shared/wgpu_present.cpp:2548-2610` 是那段 `MapAsync` + 忙等 + 逐行 `memcpy`；
 - `gtk4/display.cpp` 把结果包成 `GdkMemoryTexture`，由 GSK 采样（GPU 滤镜激活时强制 LINEAR）。
 
-这条路上，滤镜链本身只占 0.2–1 ms（WSL/llvmpipe 环境实测，见第 9 节；真机更快），
-其余全是这次往返。
+这条路仍是 GTK4/X11 overlay 不可用、强制 offscreen 或 Wayland overlay 失败时的回退路径。
+Wayland 的默认路径已在 P2 首版改为 native subsurface；X11 默认路径由 P3 native child window
+承载；成功时均不经过这里的 readback。
 
 ---
 
@@ -94,7 +96,8 @@ GTK4 没有子窗口，`GdkSurface` 是整个 toplevel 的唯一 surface，且�
 - 拿不到"控件级"的原生句柄给 wgpu 用；
 - 把 wgpu 的纹理塞给 GSK 又需要 dma-buf（第 5 节，需 patch）。
 
-这就是当前只能回读的原因——**不是 wgpu 的能力问题，是宿主没有位置放第二块画布**。
+这是 offscreen 路径只能回读的原因——**不是 wgpu 的能力问题，是宿主没有位置放第二块画布**。
+GTK4/Wayland 通过子 surface、GTK4/X11 通过 toplevel 下的 X11 子窗口建立自己的呈现面。
 
 ---
 
@@ -183,8 +186,8 @@ GTK4 的 `display.cpp` 已经有 `compute_geometry()`，GTK3 有自己的一套�
 | Windows / Win32 | L1 | 无（可选：加呈现计时） | 否 | — |
 | GTK3 / X11 | L1 | 无 | 否 | — |
 | GTK3 / Wayland | L1 | 无 | 否 | — |
-| **GTK4 / Wayland** | L0 | 取 toplevel 的 `wl_surface`，自建子 surface（desync + 空输入区 + 位置/缩放同步） | **否** | 中 |
-| **GTK4 / X11** | L0 | 以 toplevel 的 XID 为父建子 X 窗口 + 空 input shape + 菜单遮挡 | **否** | 中高 |
+| **GTK4 / Wayland** | L1 首版已接通，待验收 | 自建子 surface（desync + 空输入区 + 位置/缩放同步），失败回退 GSK | **否** | 中 |
+| **GTK4 / X11** | L1 首版已接通，待验收 | 以 toplevel 的 XID 为父建子 X 窗口 + 空 input shape + 菜单遮挡 | **否** | 中高 |
 | macOS / Cocoa | L1（原生 Metal，不经 wgpu） | 无 | 否 | — |
 | Android | 本仓库无前端；`3rdparty/libs` 有 `android-aarch64/libwgpu_native.so` | 接入时用 `ANativeWindow` source + JNI Surface | 否 | 未知 |
 
@@ -223,7 +226,7 @@ GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(gtk_widget_get_native(wi
 
 GTK4 没有子窗口，所以要自己开一个：
 
-1. `XCreateWindow(parent = toplevel XID, ...)`，尺寸 = 控件物理像素，位置 = 控件在 toplevel 内坐标；
+1. `XCreateSimpleWindow(parent = toplevel XID, ...)`，尺寸 = 控件物理像素，位置 = 控件在 toplevel 内坐标；
 2. `XShapeCombineRectangles(..., ShapeInput, ...)` 置空输入区，保证点击穿透（Wayland 的对应做法）；
 3. `XMapWindow()`；
 4. 生成 surface：`WGPUSurfaceSourceXlibWindow`。
@@ -286,10 +289,10 @@ GTK4 目前**没有 HUD 实现**（`gtk4/` 下除注释外无 OSD 代码），�
 | 阶段 | 内容 | 产物 | 验收 |
 |---|---|---|---|
 | **P1** ✅ | `WGPUPresentHost` 抽象：把 `setClientSize/Position/Visible` 提升为通用接口；几何计算收敛到 `shared/` 纯函数；Windows 与 GTK3 接入新接口 | 纯重构，行为不变 | 三个前端编译通过；截图逐像素对比与改动前一致 |
-| **P2** | GTK4 / Wayland overlay：子 surface + 位置/尺寸跟随 + `present()` 取代 `presentOffscreen()` + 回退开关 | 可用特性 | 见第 9 节指标；拖动/缩放窗口无错位；触控正常 |
-| **P3** | GTK4 / X11 子窗口：`XCreateWindow` + 空 input shape + 菜单遮挡 hook | 可用特性 | 同上；右键菜单/对话框不被遮挡 |
-| **P4** | 度量与回归：`present()` 内不再有回读的计数器、呈现计时、文档 | 可观测性 | `DESMUME_GTK4_PROFILE` 的 `gpu` 段落到链耗时量级 |
-| **P5**（可选） | L1+：跳过 CPU 的 555→8888 转换，直接上传 555（0.19 MB/帧，是现在的 1/4 带宽），在 GPU 里做反包 + 背光 uniform | 降低唯一一次上传的成本 | 上传带宽下降 4×；画面与现在逐像素一致 |
+| **P2** 🟡 | GTK4 / Wayland overlay：子 surface + 位置/尺寸跟随 + `present()` 取代 `presentOffscreen()` + 回退开关 | 已实现首版；待 Wayland 真机交互验收 | 见第 9 节指标；拖动/缩放窗口无错位；触控正常 |
+| **P3** 🟡 | GTK4 / X11 子窗口：`XCreateSimpleWindow` + 空 input shape + 菜单遮挡 hook | 首版已实现；XWayland 下已做缩放、移动与菜单回归 | 真 X11 compositor、输入穿透及其他弹窗仍待验收 |
+| **P4** ✅ | 度量与回归：native 呈现计时、native/offscreen 路径计数、profile 文档 | GTK4/WebGPU 本地构建及实机采样通过 | 稳定窗口 native 呈现持续成功且无 offscreen readback；交互回归由 P2/P3 跟踪 |
+| **P5**（可选，暂缓） | 仅对原生 BGR555 输入跳过 CPU 转换，直接上传 16bpp 数据并在 GPU 解包 | 理论上传字节数减半；当前实测收益不足以优先实施 | 像素等价；不改变默认 18-bit 色深 |
 
 P5 的前提是把 HUD 全部搬到 overlay（否则 CPU 侧仍要合成）。它是纯优化，可以最后做。
 
@@ -306,7 +309,7 @@ P5 的前提是把 HUD 全部搬到 overlay（否则 CPU 侧仍要合成）。�
   `typedef`，`compute_geometry()` / `screen_rect()` / `scale_rect()` 全部改为调用它。
 - GTK3 的几何**没有动**：它走的是 cairo 矩阵那条路，搬运它属于独立一步，等 overlay 路径
   稳定后再做。
-- `setVisible()` 只声明、还没有调用者，第一个使用者是 P3 的 X11 菜单遮挡。
+- `setVisible()` 由 P3 的 GTK4/X11 菜单遮挡处理调用，用于在 Popover 显示期间隐藏原生子窗口。
 
 等价性验证方式（不是靠肉眼）：
 
@@ -316,17 +319,66 @@ P5 的前提是把 HUD 全部搬到 overlay（否则 CPU 侧仍要合成）。�
 - 两个前端（gtk3 / gtk4）均编译通过且无新增告警；WSLg 下带 ROM 跑 360 帧，
   `DESMUME_GTK4_PROFILE` 的 `convert` / `gpu` 两段数值与重构前同量级。
 
+### 8.2 P2 首版实施记录（GTK4 / Wayland）
+
+- GTK4 的 `DesmumeDisplay` 在 Wayland 上通过 toplevel `wl_surface` 建立独立的
+  `wl_subsurface`，每帧同步控件逻辑坐标、物理像素尺寸与整数 buffer scale；窗口尺寸、
+  控件位置或 native surface 变化时更新/重建适配器。临时 unmap 保留 presenter；surface
+  更换或 widget dispose 时销毁子 surface，避免在 GTK renderer teardown 阶段提前释放 WGPU 设备。
+- presenter 的目的矩形从共享 `WGPUPresentLayout` 计算，覆盖旋转、swap、gap、单屏与
+  hybrid 布局；WebGPU presenter 同时承担已选 GPU upscaler，因此 native 路径没有
+  `presentOffscreen()` 的 map/readback 等待。
+- Wayland 直接路径仅在 GTK4 Wayland + WebGPU 构建中启用；其他后端、无可用 surface、
+  初始化失败或呈现失败时回到既有 GSK 路径。呈现失败会销毁 overlay 并恢复 offscreen GPU filter。
+- 可用 `DESMUME_GTK4_PRESENTATION=offscreen` 强制走回退路径做 A/B；overlay 是默认
+  Wayland 路径。菜单层级、触控、不同缩放屏幕和窗口拖动仍需按第 9 节在真实 compositor
+  上验收；GTK4/X11 行为见 P3 记录。
+- 本地 GTK4/Wayland + WebGPU 构建通过。当前验证尚不包含实际 Wayland compositor 的
+  运行回归，因此 P2 仍标为待验收。
+
+### 8.3 P3 首版实施记录（GTK4 / X11）
+
+- 有 X11 与 X Shape 支持时，在 GTK toplevel XID 下创建独立 X11 子窗口，并将 `ShapeInput`
+  设为空，使鼠标/触控继续由 GTK 收到；位置和尺寸按 GTK scale factor 转为物理像素。
+- 通过 GTK `map` / `unmap` emission hooks 追踪属于当前 toplevel 的 `GtkPopover`，菜单弹出时
+  隐藏子窗口，关闭后恢复。若 hook 无法安装或 X Shape 不可用，不启用 X11 overlay，保留 GSK 回退。
+- GTK4 + WebGPU 的本地构建通过；编译器对 GTK 4.18 已弃用的 X11 handle accessor 发出告警。
+- 当前 Wayland 会话中强制 `GDK_BACKEND=x11`（XWayland）并运行 synthetic-frame 窗口：缩放与移动后
+  子窗口仍贴合显示区域；打开 File Popover 时子窗口变为 unmapped，关闭后恢复 mapped；Alt+F4 正常退出。
+- 这只验证了 XWayland 的几何跟随、File Popover 遮挡和正常关闭。真 X11 compositor/WM、输入穿透、
+ 右键菜单/对话框及触控仍待验收，故 P3 保持部分验收状态。
+
+### 8.4 P4 首版度量（GTK4）
+
+- `DESMUME_GTK4_PROFILE=1` 的 `gpu` 样本覆盖 native presenter 的调用时间；`present` 样本单独记录成功的 native WebGPU surface present 耗时。两者都是 CPU monotonic wall-time，不是 GPU timestamp。
+- `routes` 行报告成功的 `native-present` 数与 offscreen `presentOffscreen()` 调用次数
+  (`offscreen-readback-attempts`)。持续运行 native overlay 时，应看到 native 计数增长且 readback attempts 为 0。
+- 用户实机采样：首个 120 帧窗口 `native-present=120`、`offscreen-readback-attempts=1`；随后 15 个窗口均为
+  `native-present=120`、`offscreen-readback-attempts=0`。首窗的单次 offscreen 调用很可能来自启动/切换阶段的过渡帧；后续稳定窗口满足零 readback。
+- 稳定窗口的 `gpu` 均值为 260–447 µs、p95 为 328–687 µs；`present` 均值为 242–433 µs、p95 为 308–672 µs。首窗 `gpu` 最大值 117 ms，另有一个后续窗口出现约 10.6 ms 的孤立峰值；其余稳态样本处于链耗时量级。
+- profiling 关闭时不读取时钟、不采样。P4 的呈现路径与计时指标通过；XWayland 下的缩放、移动、
+  File Popover 和正常关闭已做初步回归，Wayland 原生路径及输入穿透/触控仍待验证。
+
+### 8.5 P5 评估（暂缓）
+
+- 用户实测 `convert` 均值约 33–44 µs，而 `gpu` 均值为 260–447 µs、native `present` 均值为
+  242–433 µs；目前没有证据表明 CPU 色彩转换是呈现瓶颈。
+- GTK4 默认 3D 色深是 18-bit；只有帧本身为 BGR555 时才能无损直传，不能为了优化把默认输出降为
+  15-bit。当前建议暂不实现 P5，除非后续在 15-bit 模式下测得上传成为瓶颈。
+- 同一帧从 32bpp BGRA 改为 16bpp BGR555，上传字节数理论上是减半而非降至四分之一；以标准
+  256×384 帧为例，约从 0.375 MiB 降至 0.188 MiB。若将来实现，仍需逐像素验证 GPU 解包结果。
+
 ---
 
 ## 9. 验收指标
 
 按重要性排序，前两条是"是否达成 L1"的硬指标：
 
-1. **`shared/wgpu_present.cpp` 的 offscreen 分支在 overlay 模式下不被执行**（加一个计数器或
-   断言；`d.offscreen == false`）。
+1. **稳态 overlay 不执行 `shared/wgpu_present.cpp` 的 offscreen readback 分支**；profile 应报告
+   `native-present` 持续增长、`offscreen-readback-attempts=0`。首次启动/切换帧可单独观察。
 2. **每帧不再有 `wgpuBufferMapAsync` / `wgpuDevicePoll(wait=true)`**（GTK4 主线程上不应出现
    任何阻塞等待）。
-3. `DESMUME_GTK4_PROFILE=1` 的 `gpu` 段（上传 + 链 + 绘制 + 呈现）在真机上应为**链耗时量级**
+3. `DESMUME_GTK4_PROFILE=1` 的 `gpu` 段（native 模式：上传 + 链 + 绘制 + 呈现）在真机上应为**链耗时量级**
    （数百 µs 到 1 ms）。作为参照：链本身实测只占 0.2–1 ms，而滤镜耗时与 pass 数无关、与回读
    字节数线性相关，说明成本全在搬运上。
 4. 帧率不下降、RSS 不上升（现在每帧要额外分配/持有整帧纹理）。

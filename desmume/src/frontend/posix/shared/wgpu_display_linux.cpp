@@ -27,6 +27,7 @@ WGPULinuxDisplay::WGPULinuxDisplay()
 	this->active = false;
 	this->_window = NULL;
 	this->_wayland = false;
+	this->_x11Child = false;
 	this->_instanceBackends = 0;
 	this->_useOutputFilterPending = false;
 	this->_upscalerPending = WGPUPresentUpscaler_Off;
@@ -39,7 +40,7 @@ WGPULinuxDisplay::~WGPULinuxDisplay()
 
 bool WGPULinuxDisplay::beginX11(void *display, unsigned long window, uint32_t instanceBackends)
 {
-	if ( (this->_window != NULL) && !this->_wayland &&
+	if ( (this->_window != NULL) && !this->_wayland && !this->_x11Child &&
 		 static_cast<LinuxX11PresentWindow *>(this->_window)->matches((Display *)display, window) &&
 		 (this->_instanceBackends == instanceBackends) &&
 		 this->_present.isReady() )
@@ -57,6 +58,7 @@ bool WGPULinuxDisplay::beginX11(void *display, unsigned long window, uint32_t in
 
 	this->_window = new LinuxX11PresentWindow((Display *)display, window);
 	this->_wayland = false;
+	this->_x11Child = false;
 	this->_instanceBackends = instanceBackends;
 
 	if (!this->_present.begin(this->_window, instanceBackends))
@@ -76,6 +78,54 @@ bool WGPULinuxDisplay::beginX11(void *display, unsigned long window, uint32_t in
 
 	this->active = true;
 
+	return true;
+}
+
+bool WGPULinuxDisplay::beginX11Child(void *display, unsigned long parent,
+									int x, int y, uint32_t instanceBackends)
+{
+	if ( (this->_window != NULL) && !this->_wayland && this->_x11Child &&
+		 static_cast<LinuxX11PresentWindow *>(this->_window)->matchesParent(
+			 (Display *)display, parent) &&
+		 (this->_instanceBackends == instanceBackends) &&
+		 this->_present.isReady() )
+	{
+		this->active = true;
+		this->setClientPosition(x, y);
+		return true;
+	}
+
+	this->kill();
+
+	if ( (display == NULL) || (parent == 0) )
+	{
+		return false;
+	}
+
+	LinuxX11PresentWindow *window =
+		new LinuxX11PresentWindow((Display *)display, parent, x, y);
+	if (!window->isAlive())
+	{
+		delete window;
+		return false;
+	}
+
+	this->_window = window;
+	this->_wayland = false;
+	this->_x11Child = true;
+	this->_instanceBackends = instanceBackends;
+
+	if (!this->_present.begin(window, instanceBackends))
+	{
+		delete this->_window;
+		this->_window = NULL;
+		this->active = false;
+		return false;
+	}
+
+	this->_present.setUpscalerShaderSource(WGPUCreateLinuxUpscalerShaderSource());
+	this->_present.setUpscaler(this->_upscalerPending);
+	this->active = true;
 	return true;
 }
 
@@ -100,6 +150,7 @@ bool WGPULinuxDisplay::beginWayland(void *display, void *surface, int x, int y, 
 	LinuxWaylandPresentWindow *window = new LinuxWaylandPresentWindow(display, surface, x, y);
 	this->_window = window;
 	this->_wayland = true;
+	this->_x11Child = false;
 	this->_instanceBackends = instanceBackends;
 
 	if (!this->_present.begin(window, instanceBackends))
@@ -132,6 +183,8 @@ void WGPULinuxDisplay::kill()
 	}
 
 	this->_instanceBackends = 0;
+	this->_wayland = false;
+	this->_x11Child = false;
 }
 
 void WGPULinuxDisplay::setClientSize(int width, int height, int scale)
@@ -141,8 +194,8 @@ void WGPULinuxDisplay::setClientSize(int width, int height, int scale)
 		return;
 	}
 
-	// The adapter decides what to do with it: the Wayland one sizes its
-	// subsurface, the X11 one queries the window itself and ignores it.
+	// The adapter decides what to do with it: Wayland sizes its subsurface,
+	// while an X11 child resizes the native child window.
 	this->_window->setClientSize(width, height, scale);
 }
 
@@ -154,6 +207,16 @@ void WGPULinuxDisplay::setClientPosition(int x, int y)
 	}
 
 	this->_window->setClientPosition(x, y);
+}
+
+void WGPULinuxDisplay::setVisible(bool visible)
+{
+	if (this->_window == NULL)
+	{
+		return;
+	}
+
+	this->_window->setVisible(visible);
 }
 
 void WGPULinuxDisplay::setvsync(bool vsync)
@@ -227,6 +290,7 @@ WGPULinuxDisplay::WGPULinuxDisplay()
 	this->active = false;
 	this->_window = NULL;
 	this->_wayland = false;
+	this->_x11Child = false;
 	this->_instanceBackends = 0;
 	this->_useOutputFilterPending = false;
 	this->_upscalerPending = WGPUPresentUpscaler_Off;
@@ -235,10 +299,12 @@ WGPULinuxDisplay::WGPULinuxDisplay()
 WGPULinuxDisplay::~WGPULinuxDisplay() {}
 
 bool WGPULinuxDisplay::beginX11(void *, unsigned long, uint32_t) { return false; }
+bool WGPULinuxDisplay::beginX11Child(void *, unsigned long, int, int, uint32_t) { return false; }
 bool WGPULinuxDisplay::beginWayland(void *, void *, int, int, uint32_t) { return false; }
 void WGPULinuxDisplay::kill() {}
 void WGPULinuxDisplay::setClientSize(int, int, int) {}
 void WGPULinuxDisplay::setClientPosition(int, int) {}
+void WGPULinuxDisplay::setVisible(bool) {}
 void WGPULinuxDisplay::setvsync(bool) {}
 void WGPULinuxDisplay::setUseOutputFilter(bool theState) { this->_useOutputFilterPending = theState; }
 bool WGPULinuxDisplay::useOutputFilter() { return this->_useOutputFilterPending; }

@@ -335,6 +335,7 @@ static float sGpuFilterScale = 1.0f;
 static guint32 sGpuFilterBackend = 0;   /* WGPUInstanceBackend mask; 0 = auto */
 static gboolean sGpuFilterWanted = FALSE;
 static gboolean sGpuFilterReady = FALSE;
+static gboolean sNativeGpuFilterPresenter = FALSE;
 
 /* P7a: tear down the off-screen WebGPU filter pipeline.  Called on setting
  * changes, ROM unload and shutdown; safe to call repeatedly. */
@@ -489,6 +490,12 @@ desmume_emu_set_gpu_filter(int upscaler, float scale)
 	sGpuFilterUpscaler = upscaler;
 	sGpuFilterScale = scale;
 
+	if (sNativeGpuFilterPresenter)
+	{
+		release_gpu_filter();
+		return TRUE;
+	}
+
 	if (!sGpuFilterWanted)
 	{
 		release_gpu_filter();
@@ -528,6 +535,26 @@ desmume_emu_set_gpu_filter(int upscaler, float scale)
 	return TRUE;
 }
 
+void
+desmume_emu_set_native_gpu_filter_presenter(gboolean active)
+{
+	active = (active != FALSE);
+	if (sNativeGpuFilterPresenter == active)
+	{
+		return;
+	}
+
+	sNativeGpuFilterPresenter = active;
+	if (active)
+	{
+		release_gpu_filter();
+	}
+	else if (sGpuFilterWanted)
+	{
+		desmume_emu_set_gpu_filter(sGpuFilterUpscaler, sGpuFilterScale);
+	}
+}
+
 int
 desmume_emu_get_gpu_filter(void)
 {
@@ -543,14 +570,15 @@ desmume_emu_get_gpu_scale(void)
 gboolean
 desmume_emu_gpu_filter_active(void)
 {
-	return (sGpuFilterReady && sGpuFilterPresent != NULL &&
-	        sGpuFilterUpscaler != WGPUPresentUpscaler_Off) ? TRUE : FALSE;
+	return ((sNativeGpuFilterPresenter && sGpuFilterWanted) ||
+	        (sGpuFilterReady && sGpuFilterPresent != NULL &&
+	         sGpuFilterUpscaler != WGPUPresentUpscaler_Off)) ? TRUE : FALSE;
 }
 
 gboolean
 desmume_emu_self_test_gpu_filter(void)
 {
-	if (!desmume_emu_gpu_filter_active())
+	if (!desmume_emu_gpu_filter_active() || (sGpuFilterPresent == NULL))
 	{
 		return FALSE;
 	}
@@ -590,6 +618,7 @@ desmume_emu_self_test_gpu_filter(void)
 	dstRects[0] = { 0, 0, dst_w, dst_h / 2 };
 	dstRects[1] = { 0, dst_h / 2, dst_w, dst_h };
 
+	desmume_emu_profile_offscreen_readback_attempt();
 	const bool ok = sGpuFilterPresent->presentOffscreen(
 		src, src_w, src_h, srcRects, dstRects, NULL, 0, 0,
 		dst, dst_w, dst_h, NULL);
@@ -2705,10 +2734,10 @@ clamp_gpu_target_size(int *width, int *height)
 }
 
 /* Timing companion for DESMUME_GTK4_TIMING (which covers the widget side).
- * DESMUME_GTK4_PROFILE=1 times the two stages that run on the emulation
- * thread, per presented frame:
+ * DESMUME_GTK4_PROFILE=1 times the stages that run per presented frame:
  *   convert - colour conversion of the core frame into the pooled buffer
- *   gpu     - the whole WebGPU stage: upload, filter chain, render, readback
+ *   gpu     - WebGPU filter/presenter work, including native surface presentation
+ *   present - native WGPU upload, filter chain, render and surface present
  * Prints mean/p50/p95/max every PROFILE_WINDOW frames to stderr.  Off by
  * default: no clock reads and no samples on the hot path. */
 #define PROFILE_WINDOW 120
@@ -2726,11 +2755,14 @@ static struct
 	gboolean enabled;
 	ProfileSeries convert;
 	ProfileSeries gpu;
+	ProfileSeries present;
+	guint nativePresentFrames;
+	guint offscreenReadbackAttempts;
 	guint frames;
 } sProfile;
 
-static gboolean
-profile_enabled(void)
+gboolean
+desmume_emu_profile_enabled(void)
 {
 	if (!sProfile.initialized)
 	{
@@ -2803,11 +2835,39 @@ profile_flush(void)
 	g_printerr("[gtk4-profile] ---- %d frames ----\n", PROFILE_WINDOW);
 	profile_report(&sProfile.convert, "convert");
 	profile_report(&sProfile.gpu, "gpu");
+	profile_report(&sProfile.present, "present");
+	g_printerr("[gtk4-profile] routes native-present=%u offscreen-readback-attempts=%u\n",
+	           sProfile.nativePresentFrames, sProfile.offscreenReadbackAttempts);
 
 	sProfile.convert.count = 0;
 	sProfile.convert.total = 0;
 	sProfile.gpu.count = 0;
 	sProfile.gpu.total = 0;
+	sProfile.present.count = 0;
+	sProfile.present.total = 0;
+	sProfile.nativePresentFrames = 0;
+	sProfile.offscreenReadbackAttempts = 0;
+}
+
+void
+desmume_emu_profile_native_present(gint64 elapsed_usec)
+{
+	if (!desmume_emu_profile_enabled())
+	{
+		return;
+	}
+
+	profile_add(&sProfile.present, elapsed_usec);
+	sProfile.nativePresentFrames++;
+}
+
+void
+desmume_emu_profile_offscreen_readback_attempt(void)
+{
+	if (desmume_emu_profile_enabled())
+	{
+		sProfile.offscreenReadbackAttempts++;
+	}
 }
 
 /* Convert the GPU's composite frame to BGRA8888 and hand it to the display.
@@ -2836,7 +2896,7 @@ present_current_frame(void)
 	const size_t src_width = info.customWidth;
 	const size_t src_height = info.customHeight * 2;
 
-	const gboolean profiling = profile_enabled();
+	const gboolean profiling = desmume_emu_profile_enabled();
 	const gint64 frame_start = profiling ? g_get_monotonic_time() : 0;
 	gint64 convert_done = 0;
 
@@ -2878,13 +2938,17 @@ present_current_frame(void)
 	}
 
 	const gint64 gpu_start = profiling ? g_get_monotonic_time() : 0;
+	const gboolean profile_gpu_stage =
+		(sNativeGpuFilterPresenter ||
+		 (sGpuFilterReady && (sGpuFilterPresent != NULL))) ? TRUE : FALSE;
 
 	/* P7a: run the selected GPU upscaler through the WebGPU off-screen path.
 	 * The result is read back into a second pooled buffer and forwarded to the
 	 * same sink, so the GSK texture path (and all layout/rotation logic) is
 	 * unchanged. Any failure falls back to the unfiltered frame for this tick
 	 * rather than showing a stale or black screen. */
-	if (sGpuFilterReady && sGpuFilterPresent != NULL)
+	if (sGpuFilterReady && !sNativeGpuFilterPresenter &&
+	    (sGpuFilterPresent != NULL))
 	{
 		const int screen_h = out_height / 2;
 
@@ -2940,6 +3004,7 @@ present_current_frame(void)
 				dstRects[1].left = 0; dstRects[1].top = dst_screen_h;
 				dstRects[1].right = dst_w; dstRects[1].bottom = dst_h;
 
+				desmume_emu_profile_offscreen_readback_attempt();
 				const bool ok = sGpuFilterPresent->presentOffscreen(
 					(const uint32_t *)src_data, out_width, out_height,
 					srcRects, dstRects, NULL, 0, 0,
@@ -2968,7 +3033,7 @@ present_current_frame(void)
 	{
 		profile_add(&sProfile.convert, convert_done - frame_start);
 
-		if (sGpuFilterReady && sGpuFilterPresent != NULL)
+		if (profile_gpu_stage)
 		{
 			profile_add(&sProfile.gpu, g_get_monotonic_time() - gpu_start);
 		}

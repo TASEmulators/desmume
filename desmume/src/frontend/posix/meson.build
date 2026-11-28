@@ -95,6 +95,10 @@ dep_egl = dependency('egl', required: false)
 # optional when WebGPU is disabled so a minimal build does not need it.
 dep_wayland = dependency('wayland-client', required: wgpu_enabled)
 dep_x11 = dependency('x11')
+dep_xext = dependency('xext', required: false)
+if dep_xext.found()
+  add_global_arguments('-DHAVE_XSHAPE', language: 'cpp')
+endif
 
 # The FFmpeg recorder is optional. When any of the libav* modules is missing,
 # or -Dffmpeg-recording=false is passed, the feature is compiled out and the
@@ -562,6 +566,9 @@ if wgpu_enabled
 endif
 
 dependencies += [dep_x11]
+if dep_xext.found()
+  dependencies += [dep_xext]
+endif
 
 # asmjit and the ARM JIT front-end need C++20, while the rest of the emulator
 # stays on C++14.  Build them as separate archives and merge the objects into

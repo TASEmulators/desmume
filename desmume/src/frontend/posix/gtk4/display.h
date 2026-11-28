@@ -32,10 +32,10 @@ GtkWidget *desmume_display_new(void);
 
 /* `frame` is an opaque BGRA8888 GBytes of width x height pixels: the top
  * screen occupies the first height/2 rows and the bottom screen the rest.
- * Ownership transfers to the widget: it wraps the bytes in two zero-copy
- * GdkMemoryTextures and releases its reference when they are replaced or
- * the widget is disposed.  The caller must NOT unref `frame` after this
- * call.  An unmapped widget drops the frame (no texture creation, no draw). */
+ * Ownership transfers to the widget.  GTK4/Wayland and GTK4/X11 may present
+ * it directly through a native WebGPU surface; other backends and failures use
+ * GdkMemoryTexture views.  The caller must NOT unref `frame` after this call.
+ * An unmapped widget drops the frame. */
 void desmume_display_push_frame(DesmumeDisplay *display, GBytes *frame,
                                 int width, int height);
 

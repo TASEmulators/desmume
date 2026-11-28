@@ -24,12 +24,10 @@
 // which also links the Linux build of wgpu-native (libwgpu_native.so) and the
 // Wayland client library. Both adapters are then available.
 //
-// The GTK frontend renders into the drawing area's GdkWindow, which is a native
-// X11 window or wl_surface depending on the active GDK backend:
-//   X11     : gdk_x11_window_get_xid() + GDK_DISPLAY_XDISPLAY()
-//   Wayland : gdk_wayland_window_get_wl_surface() + gdk_wayland_display_get_wl_display()
-// LinuxWaylandPresentWindow::setClientSize() has to be pushed by the frontend,
-// since Wayland has no synchronous client-size query.
+// GTK3 presents into the drawing area's native window/surface. GTK4 instead
+// creates an input-transparent X11 child window or a Wayland subsurface because
+// its video widget has no native child of its own. Wayland size and position
+// are pushed by the frontend because there is no synchronous size query.
 //
 // On Wayland, GDK and wgpu cannot both attach buffers to the drawing area's
 // wl_surface: GDK commits its Cairo frame there every frame, and the compositor
@@ -48,9 +46,15 @@ class LinuxX11PresentWindow : public WGPUPresentWindow
 {
 public:
 	LinuxX11PresentWindow(Display *display, unsigned long window);
+	LinuxX11PresentWindow(Display *display, unsigned long parent, int x, int y);
 	~LinuxX11PresentWindow();
 
 	bool matches(Display *display, unsigned long window) const;
+	bool matchesParent(Display *display, unsigned long parent) const;
+
+	void setClientSize(int width, int height, int scale) override;
+	void setClientPosition(int x, int y) override;
+	void setVisible(bool visible) override;
 
 	bool getClientSize(int *width, int *height) const;
 	void *createSurface(void *instance);
@@ -59,6 +63,9 @@ public:
 private:
 	Display *_display;
 	unsigned long _window;
+	unsigned long _parent;
+	bool _ownsWindow;
+	bool _visible;
 };
 
 // The Wayland handles are kept as void* (wl_display*, wl_surface*,

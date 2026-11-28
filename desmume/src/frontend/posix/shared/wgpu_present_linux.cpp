@@ -24,6 +24,10 @@
 
 #include <string.h>
 
+#if defined(HAVE_XSHAPE)
+#include <X11/extensions/shape.h>
+#endif
+
 #include <wayland-client.h>
 
 #include "webgpu.h"
@@ -35,17 +39,111 @@
 LinuxX11PresentWindow::LinuxX11PresentWindow(Display *display, unsigned long window)
 	: _display(display)
 	, _window(window)
+	, _parent(0)
+	, _ownsWindow(false)
+	, _visible(true)
 {
+}
+
+LinuxX11PresentWindow::LinuxX11PresentWindow(Display *display, unsigned long parent,
+											 int x, int y)
+	: _display(display)
+	, _window(0)
+	, _parent(parent)
+	, _ownsWindow(true)
+	, _visible(true)
+{
+#if defined(HAVE_XSHAPE)
+	if ((display == NULL) || (parent == 0))
+	{
+		return;
+	}
+
+	int eventBase = 0;
+	int errorBase = 0;
+	int majorVersion = 0;
+	int minorVersion = 0;
+	if (!XShapeQueryExtension(display, &eventBase, &errorBase) ||
+	    !XShapeQueryVersion(display, &majorVersion, &minorVersion) ||
+	    (majorVersion < 1) || ((majorVersion == 1) && (minorVersion < 1)))
+	{
+		return;
+	}
+
+	this->_window = (unsigned long)XCreateSimpleWindow(
+		display, (Window)parent, x, y, 1, 1, 0, 0, 0);
+	if (this->_window == 0)
+	{
+		return;
+	}
+
+	XShapeCombineRectangles(display, (Window)this->_window, ShapeInput,
+							0, 0, NULL, 0, ShapeSet, Unsorted);
+	XMapWindow(display, (Window)this->_window);
+	XFlush(display);
+#else
+	(void)x;
+	(void)y;
+#endif
 }
 
 LinuxX11PresentWindow::~LinuxX11PresentWindow()
 {
 	// The Display connection belongs to the frontend; do not close it here.
+	if (this->_ownsWindow && (this->_window != 0) && (this->_display != NULL))
+	{
+		XDestroyWindow(this->_display, (Window)this->_window);
+	}
 }
 
 bool LinuxX11PresentWindow::matches(Display *display, unsigned long window) const
 {
-	return (this->_display == display) && (this->_window == window);
+	return !this->_ownsWindow && (this->_display == display) && (this->_window == window);
+}
+
+bool LinuxX11PresentWindow::matchesParent(Display *display, unsigned long parent) const
+{
+	return this->_ownsWindow && (this->_display == display) && (this->_parent == parent);
+}
+
+void LinuxX11PresentWindow::setClientSize(int width, int height, int)
+{
+	if (this->_ownsWindow && (this->_display != NULL) && (this->_window != 0) &&
+	    (width > 0) && (height > 0))
+	{
+		XResizeWindow(this->_display, (Window)this->_window,
+					  (unsigned int)width, (unsigned int)height);
+		XFlush(this->_display);
+	}
+}
+
+void LinuxX11PresentWindow::setClientPosition(int x, int y)
+{
+	if (this->_ownsWindow && (this->_display != NULL) && (this->_window != 0))
+	{
+		XMoveWindow(this->_display, (Window)this->_window, x, y);
+		XFlush(this->_display);
+	}
+}
+
+void LinuxX11PresentWindow::setVisible(bool visible)
+{
+	if (!this->_ownsWindow || (this->_display == NULL) || (this->_window == 0) ||
+	    (this->_visible == visible))
+	{
+		return;
+	}
+
+	this->_visible = visible;
+	if (visible)
+	{
+		XMapWindow(this->_display, (Window)this->_window);
+	}
+	else
+	{
+		XUnmapWindow(this->_display, (Window)this->_window);
+	}
+	XFlush(this->_display);
 }
 
 bool LinuxX11PresentWindow::getClientSize(int *width, int *height) const

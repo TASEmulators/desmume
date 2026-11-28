@@ -49,6 +49,12 @@ public:
 	// masks enumerated by WGPURender_GetBackendMask().
 	bool beginX11(void *display, unsigned long window, uint32_t instanceBackends = 0);
 
+	// X11 counterpart for GTK4, whose video widget has no native child window.
+	// Creates an input-transparent child of the toplevel XID at physical-pixel
+	// coordinates. `setClientSize/Position/Visible()` updates that child.
+	bool beginX11Child(void *display, unsigned long parent, int x, int y,
+					   uint32_t instanceBackends = 0);
+
 	// Wayland counterpart. `display` is a wl_display* and `surface` GDK's
 	// drawing-area wl_surface*; the adapter presents through a child
 	// wl_subsurface. `x`/`y` are the drawing area's position inside GDK's
@@ -65,6 +71,7 @@ public:
 	// `scale` is GDK's integer buffer scale.
 	void setClientSize(int width, int height, int scale);
 	void setClientPosition(int x, int y);
+	void setVisible(bool visible);
 
 	void setvsync(bool vsync);
 	void setUseOutputFilter(bool theState);
@@ -101,6 +108,7 @@ private:
 
 	uint32_t _instanceBackends;
 	bool _wayland;
+	bool _x11Child;
 	bool _useOutputFilterPending;
 	int _upscalerPending;
 

@@ -164,10 +164,12 @@ gboolean desmume_emu_add_cheat(guint32 address, int sizeInBytes, guint32 value,
 void desmume_emu_set_cheats_disabled(gboolean disabled);
 gboolean desmume_emu_get_cheats_disabled(void);
 
-/* ---- P7a: WebGPU off-screen GPU filters ----------------------------- */
+/* ---- P7a: WebGPU GPU filters ---------------------------------------- */
 
 /* Configure the optional GPU upscaler filter that runs between the core frame
- * and the display.  `upscaler` is a WGPUPresentUpscaler value (0 = off);
+ * and the display.  GTK4/Wayland runs it in the native presenter; the
+ * off-screen readback path is retained for fallback backends.  `upscaler` is
+ * a WGPUPresentUpscaler value (0 = off);
  * `scale` is the smallest linear upscale factor applied to the two screens
  * (>= 1).  The chain normally targets the size the screens are drawn at (see
  * desmume_emu_set_screen_size_func()), and `scale` only raises that target
@@ -186,18 +188,28 @@ float desmume_emu_get_gpu_scale(void);
 /* Whether a GPU filter is actually running (device created and filter not
  * off). Useful for the menu tick / status readout. */
 gboolean desmume_emu_gpu_filter_active(void);
+/* Route GPU filtering through the native window presenter when GTK has a
+ * usable surface, avoiding the off-screen readback path. */
+void desmume_emu_set_native_gpu_filter_presenter(gboolean active);
+
+/* Whether DESMUME_GTK4_PROFILE=1 is active. */
+gboolean desmume_emu_profile_enabled(void);
+
+/* Add the successful native present duration to DESMUME_GTK4_PROFILE. */
+void desmume_emu_profile_native_present(gint64 elapsed_usec);
+
+/* Count an off-screen WebGPU operation that maps its result back to the CPU. */
+void desmume_emu_profile_offscreen_readback_attempt(void);
 
 /* Diagnostic: run one synthetic frame through the active off-screen filter
  * and report whether the GPU render + readback completed.  Does not touch the
- * display sink. Returns TRUE only when a filter is active and the whole path
- * (render, map, copy) succeeded; used by automated smoke tests. */
+ * display sink. Returns FALSE while filtering is routed to a native presenter. */
 gboolean desmume_emu_self_test_gpu_filter(void);
 
 /* Screen presentation backend (the GTK4 counterpart of GTK3's
- * "Screen presentation" combo).  GTK4 presents through a GdkTexture, so the
- * WebGPU path is the off-screen filter above: choosing a backend pins the
- * WGPUInstanceBackend the filter device is created on.  A build without
- * WebGPU reports zero entries, in which case only the software path exists.
+ * "Screen presentation" combo).  Choosing a backend pins the WGPUInstanceBackend
+ * used by native Wayland presentation or the off-screen fallback.  A build
+ * without WebGPU reports zero entries, in which case only the software path exists.
  * Index 0..count-1; mask() is the WGPUInstanceBackend bit to store in the
  * config, label() a short backend name ("Vulkan", "OpenGL", ...). */
 int desmume_emu_presentation_backend_count(void);
