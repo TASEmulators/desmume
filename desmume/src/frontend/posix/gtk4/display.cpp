@@ -142,6 +142,13 @@ struct _DesmumeDisplay
 	gboolean swap;
 	double hybrid_scale; /* <= 0: compute like GTK3 */
 
+	/* GTK3's "Secondary Video Filter": a cairo_filter_t value that selects how
+	 * the frame texture is sampled when it is scaled to the widget.  Kept as
+	 * the cairo enum so the config key means the same thing in both
+	 * frontends; scaled_filter caches the GskScalingFilter it maps to. */
+	int secondary_filter;
+	GskScalingFilter scaled_filter;
+
 	gboolean stylus_active;
 	/* Primary button is held down over the touch screen.  Motion only feeds
 	 * the stylus position while this is set, matching GTK3's `click` latch. */
@@ -375,13 +382,56 @@ compute_transform_matrix(const Geometry *g, int width, int height,
 
 /* --------------------------------------------------------------- snapshot */
 
+/* Map a rectangle from framebuffer space into the space the snapshot builds
+ * (centred, rotated, scaled): p' = (p - fit/2) * scale.  This is the same
+ * transform compute_transform_matrix() applies for hit testing, minus the
+ * rotation and the centre translation, which stay in the snapshot itself. */
+static void
+scale_rect(const Geometry *g, double *x, double *y, double *w, double *h)
+{
+	*x = (*x - g->fit_w / 2.0) * g->scale;
+	*y = (*y - g->fit_h / 2.0) * g->scale;
+	*w = *w * g->scale;
+	*h = *h * g->scale;
+}
+
+/* Map GTK3's cairo_filter_t onto what GSK can do.  GskTextureNode (from
+ * gtk_snapshot_append_texture) has no filter control and always samples
+ * linearly, which is why the display used to be linear-only; GskTextureScaleNode
+ * (GTK 4.10) takes a GskScalingFilter instead.  GSK only offers linear,
+ * nearest and trilinear, so Cairo's FAST/GOOD/BILINEAR/GAUSSIAN all collapse
+ * to LINEAR and BEST (which asks cairo for the best available, i.e. mipmapped
+ * filtering) maps to TRILINEAR. */
+static GskScalingFilter
+scaling_filter_for_cairo(int cairo_filter)
+{
+	switch (cairo_filter)
+	{
+	case CAIRO_FILTER_NEAREST:
+		return GSK_SCALING_FILTER_NEAREST;
+
+	case CAIRO_FILTER_BEST:
+		return GSK_SCALING_FILTER_TRILINEAR;
+
+	case CAIRO_FILTER_FAST:
+	case CAIRO_FILTER_GOOD:
+	case CAIRO_FILTER_BILINEAR:
+	case CAIRO_FILTER_GAUSSIAN:
+	default:
+		return GSK_SCALING_FILTER_LINEAR;
+	}
+}
+
 static void
 append_screen(GtkSnapshot *snapshot, GdkTexture *texture,
-              double x, double y, double w, double h)
+              double x, double y, double w, double h,
+              GskScalingFilter filter)
 {
 	const graphene_rect_t rect = GRAPHENE_RECT_INIT((float)x, (float)y,
 	                                                (float)w, (float)h);
-	gtk_snapshot_append_texture(snapshot, texture, &rect);
+	GskRenderNode *node = gsk_texture_scale_node_new(texture, &rect, filter);
+	gtk_snapshot_append_node(snapshot, node);
+	gsk_render_node_unref(node);
 }
 
 static void
@@ -409,33 +459,41 @@ desmume_display_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 
 	const graphene_point_t center = GRAPHENE_POINT_INIT(width / 2.0f,
 	                                                    height / 2.0f);
-	const graphene_point_t origin = GRAPHENE_POINT_INIT(-(float)(g.fit_w / 2.0),
-	                                                    -(float)(g.fit_h / 2.0));
 
+	/* The widget scale is applied to the rectangles instead of the snapshot
+	 * transform.  GSK only honours the filter of a texture scale node when the
+	 * node's bounds differ from the texture: with 1:1 bounds it renders the
+	 * node like a plain GskTextureNode (always linear) and a scale in an
+	 * ancestor transform cannot bring the filter back.  Scaling the bounds is
+	 * mathematically the same transform (rotate stays, see
+	 * compute_transform_matrix() used for the touch mapping). */
 	gtk_snapshot_save(snapshot);
 	gtk_snapshot_translate(snapshot, &center);
 	gtk_snapshot_rotate(snapshot, (float)g.rotation);
-	gtk_snapshot_scale(snapshot, (float)g.scale, (float)g.scale);
-	gtk_snapshot_translate(snapshot, &origin);
 
 	double x, y, w, h;
 	if (screen_rect(self, &g, FALSE, &x, &y, &w, &h))
 	{
-		append_screen(snapshot, self->tex_top, x, y, w, h);
+		scale_rect(&g, &x, &y, &w, &h);
+		append_screen(snapshot, self->tex_top, x, y, w, h, self->scaled_filter);
 	}
 	if (screen_rect(self, &g, TRUE, &x, &y, &w, &h))
 	{
-		append_screen(snapshot, self->tex_bottom, x, y, w, h);
+		scale_rect(&g, &x, &y, &w, &h);
+		append_screen(snapshot, self->tex_bottom, x, y, w, h, self->scaled_filter);
 	}
 
 	/* gtk/main.cpp:3219 draws the gap last, in the same unrotated space. */
 	if (g.gap > 0.0)
 	{
 		const GdkRGBA gap_color = { 0.3, 0.3, 0.3, 1.0 };
-		const double gap_x = g.hybrid > 0.0 ? frame_width(self) * g.hs : 0.0;
+		double gap_x = g.hybrid > 0.0 ? frame_width(self) * g.hs : 0.0;
+		double gap_y = frame_height(self);
+		double gap_w = frame_width(self);
+		double gap_h = g.gap;
+		scale_rect(&g, &gap_x, &gap_y, &gap_w, &gap_h);
 		const graphene_rect_t gap = GRAPHENE_RECT_INIT(
-			(float)gap_x, (float)frame_height(self),
-			(float)frame_width(self), (float)g.gap);
+			(float)gap_x, (float)gap_y, (float)gap_w, (float)gap_h);
 		gtk_snapshot_append_color(snapshot, &gap_color, &gap);
 	}
 
@@ -596,6 +654,19 @@ DEFINE_SETTER(swap, gboolean, swap)
 DEFINE_SETTER(hybrid_scale, double, hybrid_scale)
 
 #undef DEFINE_SETTER
+
+/* GTK3 re-draws with a different cairo filter without redoing the layout, and
+ * so does this: only the sampling of the two textures changes. */
+void
+desmume_display_set_secondary_filter(DesmumeDisplay *self, int cairo_filter)
+{
+	g_return_if_fail(DESMUME_IS_DISPLAY(self));
+
+	self->secondary_filter = cairo_filter;
+	self->scaled_filter = scaling_filter_for_cairo(cairo_filter);
+
+	gtk_widget_queue_draw(GTK_WIDGET(self));
+}
 
 /* ----------------------------------------------------------------- mapping */
 
@@ -873,6 +944,9 @@ desmume_display_init(DesmumeDisplay *self)
 {
 	self->layout = DESMUME_LAYOUT_VERTICAL;
 	self->hybrid_scale = -1.0; /* auto, matching GTK3's draw_params */
+	/* GTK3 defaults to CAIRO_FILTER_NEAREST (config default is 3 as well). */
+	self->secondary_filter = CAIRO_FILTER_NEAREST;
+	self->scaled_filter = scaling_filter_for_cairo(self->secondary_filter);
 
 	gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
 	gtk_widget_add_css_class(GTK_WIDGET(self), "desmume-display");

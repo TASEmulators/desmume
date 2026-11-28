@@ -529,6 +529,36 @@
             </item>
           </section>
         </submenu>
+        <submenu>
+          <attribute name='label' translatable='yes'>S_econdary Video Filter</attribute>
+          <section>
+            <item>
+              <attribute name='label' translatable='yes'>_Fast</attribute>
+              <attribute name='action'>app.interpolation</attribute>
+              <attribute name='target' type='s'>'fast'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Nearest-neighbor</attribute>
+              <attribute name='action'>app.interpolation</attribute>
+              <attribute name='target' type='s'>'nearest'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Good</attribute>
+              <attribute name='action'>app.interpolation</attribute>
+              <attribute name='target' type='s'>'good'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>B_ilinear</attribute>
+              <attribute name='action'>app.interpolation</attribute>
+              <attribute name='target' type='s'>'bilinear'</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>B_est</attribute>
+              <attribute name='action'>app.interpolation</attribute>
+              <attribute name='target' type='s'>'best'</attribute>
+            </item>
+          </section>
+        </submenu>
         <item>
           <attribute name='label' translatable='yes'>_Fullscreen</attribute>
           <attribute name='action'>app.fullscreen</attribute>

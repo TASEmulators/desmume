@@ -407,7 +407,11 @@ static void desmume_display_snapshot(GtkWidget *w, GtkSnapshot *snap)
 - 父 `GBytes` 用 `g_bytes_new_with_free_func()` 包住双缓冲帧，纹理上传后旧缓冲下一帧才能复用。
 - 尺寸：用 `gtk_widget_get_width/height`，不要再用 `configure_event`。
 - 重绘：`gtk_widget_queue_draw()`；缩放因子用 `gtk_widget_get_scale_factor()`。
-- **过滤方式差异**：GSK 的纹理节点只做线性过滤，没有 Cairo 的 `CAIRO_FILTER_NEAREST`。整数倍 + 90° 旋转时两者像素等价；非整数倍时线性更好看但与 GTK3 有差异。需要严格 nearest 时用 `presentation=cairo` 回退路径。
+- **过滤方式差异**：普通 `GskTextureNode`（`gtk_snapshot_append_texture()`）只做线性过滤，没有
+  Cairo 的 `CAIRO_FILTER_NEAREST`。GTK 4.10 起的 `GskTextureScaleNode` 可以指定
+  LINEAR / NEAREST / TRILINEAR，P12 已用它接上 GTK3 的 "Secondary Video Filter"（默认 nearest）；
+  注意该滤波只在**节点自身缩放**时生效，缩放必须做进节点 bounds 而不是祖先变换，否则 GSK 会把它
+  当成 1:1 的普通纹理节点、退回线性。
 - 需要"点对点"或自定义 shader 时（upscaler），才走 wgpu。
 
 ### 4.4 输入
@@ -1787,6 +1791,58 @@ GTK4 沿用既有的统一窗口，把三页扩成八页。
 - **未做**：没有在真实显示器上跑过菜单与设置页；上线前建议人工过一遍：菜单选 HQ2x 画面
   放大清晰、切回 None 恢复原尺寸且不掉帧、设置页线程数改成 1 后接缝消失、关掉再开程序
   勾选保持、`View → Screen Gap` 在 2× 滤镜下宽度正常。
+
+---
+
+### P12：Secondary Video Filter 次级采样滤镜（2026-11-28）
+
+**目标**：GTK3 的 `[View] SecondaryFilter`（View → Secondary Video Filter）在 GTK4 里一直是死配置：
+`config_opts.h` 有这一项，但全代码无人读取，画面恒定走 GSK 的线性采样。本轮把它接通，
+让"帧纹理放大到窗口时怎么采样"可以选，默认与 GTK3 一致（nearest）。
+
+**GTK3 侧审查结果**（`frontend/posix/gtk/`）：
+- 配置：`OPT(view_cairoFilter, int, 3, View, SecondaryFilter)`，默认 3 = `CAIRO_FILTER_NEAREST`；
+- 菜单：View → "S_econdary Video Filter"，5 项 Fast / Nearest-neighbor / Good / Bilinear / Best
+  （字符串 target `fast/nearest/good/bilinear/best`，action 名 `app.interpolation`，默认 state
+  `"nearest"`）；`Modify_Interpolation()` 另外还认 `gaussian`，但菜单从未提供；
+- 生效点：`drawScreen()` 里 `cairo_pattern_set_filter(cairo_get_source(cr), Interpolation)`，
+  即**整块屏幕面绘制到窗口时**的采样方式（与 CPU 滤镜 `VideoFilter` 是两码事：后者先缩放像素，
+  前者再决定怎么把结果贴到窗口）；
+- 启动：`Interpolation = (cairo_filter_t)config.view_cairoFilter.get();` 并把菜单 state 同步。
+
+**GTK4 侧改动**：
+
+| 路径 | 改动 |
+|---|---|
+| `gtk4/display.{h,cpp}` | 新增 `desmume_display_set_secondary_filter(display, cairo_filter)`，参数就是 GTK3 存的 `cairo_filter_t` 整数（共享 `config.cfg` 语义不变）。内部映射到 `GskScalingFilter`：NEAREST → NEAREST，BEST → TRILINEAR，FAST/GOOD/BILINEAR/GAUSSIAN → LINEAR（GSK 只有这三种）。`append_screen()` 改用 `gsk_texture_scale_node_new()`；默认 NEAREST |
+| `gtk4/display.cpp` | **缩放的落点从 snapshot 变换挪到节点 bounds**：`scale_rect()` 把每块屏的矩形按 `(p - fit/2) * scale` 预缩放，snapshot 只保留 `translate(center)` + `rotate()`。原因见下 |
+| `gtk4/menu.ui` | View 菜单新增「S_econdary Video Filter」子菜单，5 项与 GTK3 同名同 target |
+| `gtk4/main.cpp` | `app.interpolation` 字符串 action（与 GTK3 同名同 target），写回 `view_cairoFilter` 并走 `ApplyViewSettings()`；启动时把无对应菜单项的值（gaussian）归一成 nearest，再同步勾选 |
+
+**关键坑（实测出来的）**：`GskTextureScaleNode` 的滤波只在**节点自己把纹理缩放到 bounds**时生效。
+如果节点 bounds 恰好等于纹理尺寸（1:1），GSK 会按普通 `GskTextureNode` 处理、固定线性采样；
+此时把缩放放在祖先 `gtk_snapshot_scale()` 里也救不回来（祖先变换只改变采样位置，不改变采样器）。
+矩阵实测（2×2 棋盘纹理，`GskGLRenderer`）：
+
+| 构造 | 结果 |
+|---|---|
+| 普通 `GskTextureNode`，bounds 8×8 | 线性（模糊） |
+| scale node NEAREST，bounds 8×8 | 锐利 ✅ |
+| scale node NEAREST，bounds 2×2（1:1）+ 祖先 4× | 线性（滤波被忽略） |
+| scale node NEAREST，bounds 8×8 + 祖先 4× | 锐利（祖先变换不夺走采样器） |
+
+所以必须让节点 bounds ≠ 纹理尺寸，也就是把 widget 的 `g.scale` 从 snapshot 挪进矩形。
+`compute_transform_matrix()`（触摸映射用）保持不变——预缩放矩形 + 快照里的旋转/平移在数学上等价。
+
+**验证**（macOS，GTK 4.24.2，`GskGLRenderer`，离屏 `gsk_renderer_render_texture()` 回读）：
+- 采样：1px 黑白棋盘帧在 300×150（scale≈0.78）下，nearest 输出 **0 个灰像素**（纯 0/255），
+  bilinear/fast 为 13400/19564 灰，best(trilinear) 数值与 bilinear 不同（走 mipmap 路径）；
+- 几何回归：把旧快照实现原样复制进测试程序逐像素对照，single/horizontal/vertical(2× 整数)/
+  hybrid-equal/hybrid-vertical 全部 **0 差异**；rot 90/180 + 非整数缩放时最佳对齐偏移仍是 (0,0)
+  （即位置正确），只有约 2% 采样点的插值相位不同（节点 bounds 取整精度导致，视觉上是边缘半像素带）；
+- 编译：四个改动 TU 在 meson 真实参数下零新增告警；`gtk4-builder-tool validate menu.ui` 通过；
+- **未做**：没有在真实显示器上点过菜单；旋转 90° + 非整数缩放时 nearest 不是 100% 锐利
+  （约 9% 像素落在边缘混合带），GTK3 的 Cairo 路径在同等条件下是全锐利的——属 GSK 侧的差异。
 
 ---
 

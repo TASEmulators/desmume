@@ -1739,6 +1739,12 @@ ApplyViewSettings(void)
 
 	desmume_display_set_swap(display, pConfig->view_swap.get() ? TRUE : FALSE);
 	desmume_display_set_gap(display, pConfig->view_gap.get() ? DESMUME_GAP_SIZE : 0);
+
+	/* GTK3's "Secondary Video Filter": how the frame texture is sampled when
+	 * the widget scales it.  Stored as a cairo_filter_t, exactly like GTK3's
+	 * [View] SecondaryFilter, so a config written by either frontend means the
+	 * same thing. */
+	desmume_display_set_secondary_filter(display, pConfig->view_cairoFilter.get());
 }
 
 /* Each view action updates the widget through ApplyViewSettings() and the
@@ -1918,6 +1924,71 @@ ActionCpuFilter(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 	char state[16];
 	g_snprintf(state, sizeof(state), "%d", type);
 	SetActionStringState("cpufilter", state);
+}
+
+/* GTK3's "Secondary Video Filter" (modify_interpolation() in gtk/main.cpp).
+ * The stored number is a cairo_filter_t so the shared [View] SecondaryFilter
+ * key keeps its GTK3 meaning; display.cpp maps it onto a GskScalingFilter.
+ * GTK3's handler also accepted "gaussian", but its menu never offered it and
+ * GSK has no counterpart, so it is not exposed here. */
+static const struct
+{
+	const char *key;
+	int filter; /* cairo_filter_t */
+} kSecondaryFilters[] =
+{
+	{ "fast",     CAIRO_FILTER_FAST },
+	{ "nearest",  CAIRO_FILTER_NEAREST },
+	{ "good",     CAIRO_FILTER_GOOD },
+	{ "bilinear", CAIRO_FILTER_BILINEAR },
+	{ "best",     CAIRO_FILTER_BEST }
+};
+
+static int
+SecondaryFilterFromKey(const char *key)
+{
+	for (guint i = 0; i < G_N_ELEMENTS(kSecondaryFilters); ++i)
+	{
+		if (g_strcmp0(key, kSecondaryFilters[i].key) == 0)
+		{
+			return kSecondaryFilters[i].filter;
+		}
+	}
+
+	return CAIRO_FILTER_NEAREST;
+}
+
+static const char *
+SecondaryFilterKey(int filter)
+{
+	for (guint i = 0; i < G_N_ELEMENTS(kSecondaryFilters); ++i)
+	{
+		if (kSecondaryFilters[i].filter == filter)
+		{
+			return kSecondaryFilters[i].key;
+		}
+	}
+
+	return "nearest";
+}
+
+static void
+ActionInterpolation(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+	(void)action;
+	(void)user_data;
+
+	const int filter = SecondaryFilterFromKey(
+		g_variant_get_string(parameter, NULL));
+
+	if (pConfig != NULL)
+	{
+		pConfig->view_cairoFilter.set(filter);
+		pConfig->save();
+	}
+
+	ApplyViewSettings();
+	SetActionStringState("interpolation", SecondaryFilterKey(filter));
 }
 
 static void ActionFullscreen(GSimpleAction *action, GVariant *parameter, gpointer user_data)
@@ -2265,6 +2336,7 @@ static const GActionEntry app_entries[] =
 	{ "tool",           ActionTool,       "u",  NULL,   NULL },
 	{ "gpufilter",      ActionGpuFilter,  "s",  "'0'",  NULL },
 	{ "cpufilter",      ActionCpuFilter,  "s",  "'0'",  NULL },
+	{ "interpolation",  ActionInterpolation, "s", "'nearest'", NULL },
 	{ "config",         ActionConfig,     NULL, NULL,   NULL },
 	{ "configpage",     ActionConfigPage, "s",  NULL,   NULL },
 	{ "cheatsdisable",  NULL,             NULL, "false", CheatsDisableChanged },
@@ -2445,6 +2517,26 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 		SetActionStringState("rotate", rot_state);
 		SetActionBooleanState("swapscreens", pConfig->view_swap.get() ? TRUE : FALSE);
 		SetActionBooleanState("gap", pConfig->view_gap.get() ? TRUE : FALSE);
+
+		/* Secondary video filter.  The stored value is a cairo_filter_t; a
+		 * value with no menu entry (gaussian, only reachable by editing the
+		 * config by hand) is normalised to GTK3's nearest default so the
+		 * checkmark and what display.cpp samples stay in step. */
+		int secondary = pConfig->view_cairoFilter.get();
+		switch (secondary)
+		{
+		case CAIRO_FILTER_FAST:
+		case CAIRO_FILTER_GOOD:
+		case CAIRO_FILTER_NEAREST:
+		case CAIRO_FILTER_BILINEAR:
+		case CAIRO_FILTER_BEST:
+			break;
+		default:
+			secondary = CAIRO_FILTER_NEAREST;
+			pConfig->view_cairoFilter.set(secondary);
+			break;
+		}
+		SetActionStringState("interpolation", SecondaryFilterKey(secondary));
 
 		ApplyViewSettings();
 	}

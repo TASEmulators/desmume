@@ -48,6 +48,15 @@ void desmume_display_set_rotation(DesmumeDisplay *display, int degrees);
 void desmume_display_set_gap(DesmumeDisplay *display, int gap);
 void desmume_display_set_swap(DesmumeDisplay *display, gboolean swap);
 
+/* GTK3's "Secondary Video Filter" (View menu, config [View] SecondaryFilter):
+ * how the frame texture is sampled when it is scaled to the widget.  `filter`
+ * is a cairo_filter_t value, the same integers GTK3 stores, so the shared
+ * config keeps its meaning: NEAREST(3) samples the closest texel, BEST(2)
+ * becomes GSK's mipmapped trilinear filter, and FAST/GOOD/BILINEAR/GAUSSIAN
+ * all become linear, because GSK only offers linear/nearest/trilinear.
+ * The default is NEAREST, matching GTK3. */
+void desmume_display_set_secondary_filter(DesmumeDisplay *display, int filter);
+
 /* Override the big-screen scale of the hybrid layouts.  Values <= 0 (the
  * default) let the widget compute it exactly like GTK3: 2 + gap/h for
  * hybrid-equal, and the window-aspect-driven ratio for hybrid-vertical. */
