@@ -4,8 +4,8 @@
 > 迁移目标：`desmume/src/frontend/posix/gtk4/`（新增目录，GTK4）
 > 原则：**`gtk/` 一行不改，保持可编译、可发布**；所有新工作只进 `gtk4/`
 > 基线版本：**GTK ≥ 4.10**（理由见 §3 D2），实际验证目标 4.14+
-> 状态：P0–P8 全部完成。P4 工具（IO registers / RAM Watch / RAM Search / Play·Record Movie / Lua 控制台）；P4c Windows 内存监视弹窗移植（RAM Watch Add Cheat + RAM Search Add Watch 注释弹窗）；P4d Memory Viewer 内存查看器（对齐 Windows `memView.cpp` / macOS `MemoryViewerWindow`，tool index 4）；P5 金手指列表窗口；P6 性能与打磨（停绘/帧池零拷贝重构/非活动降频/呈现计时）；P7 wgpu（离屏渲染 + buffer 回读 + GPU 滤镜对齐 + GResource WGSL + View→GPU Filter 菜单）；P8 收尾（GTK4 desktop/metainfo/man、安装布局、CI 资产校验、弃用审计）——迁移全部落地（§14）
-> 日期：2026-11-20
+> 状态：P0–P8 全部完成。P4 工具（IO registers / RAM Watch / RAM Search / Play·Record Movie / Lua 控制台）；P4c Windows 内存监视弹窗移植（RAM Watch Add Cheat + RAM Search Add Watch 注释弹窗）；P4d Memory Viewer 内存查看器（对齐 Windows `memView.cpp` / macOS `MemoryViewerWindow`，tool index 4）；P5 金手指列表窗口；P6 性能与打磨（停绘/帧池零拷贝重构/非活动降频/呈现计时）；P7 wgpu（离屏渲染 + buffer 回读 + GPU 滤镜对齐 + GResource WGSL + View→GPU Filter 菜单）；P8 收尾（GTK4 desktop/metainfo/man、安装布局、CI 资产校验、弃用审计）；P9 设置八页；P10 ROM 生命周期 + 图层；P11 CPU 视频滤镜；P12 次级采样滤镜；P13 可移植文件监视；P14 录像（FFmpeg / x264 / FLAC）——迁移全部落地（§14）
+> 日期：2026-11-20（P14 补充于 2026-11-29）
 
 ---
 
@@ -714,6 +714,7 @@ GTK4 里 `GtkDrawingArea` 不再有独立 `GdkWindow`，`WGPU_PresentFrame()` �
 | **P8** | 收尾 | 文档、桌面文件、man、CI 矩阵、弃用清理 | 发布检查表全过 | 1 周 |
 | **P9** | 设置补齐 | 8 页统一设置窗；路径/Slot/固件/Wi-Fi/麦克风/3D 实验开关；BGR666 输出 | 与 GTK3 各设置对话框逐项对齐 | 1 周 |
 | **P10** | ROM 生命周期 + 图层 | ROM Info、存档导入/导出、`Saves 0–6`、ADVANsCEne 导入、View Layers 10 项 | 与 GTK3/Windows 同名菜单项行为一致 | 3–4 天 |
+| **P14** | 录像 | File → Record video/audio：FFmpeg（编码器/容器/布局）、x264、FLAC、Stop | 文件可播放；`[Recording]` 与 GTK3 互读 | 3–5 天 |
 
 总计约 **12–18 周**（单人、熟悉 GTK 的前提下）。P0–P3 完成即可日常使用；P4–P5 决定能否替代 GTK3；P7 不补齐则 GPU 滤镜功能缺位，不能宣布完全对齐。
 
@@ -1885,6 +1886,57 @@ GTK3 默认仍是 nearest（`config_opts.h` 的默认值 3 与 action 默认 sta
 - `ninja` 全量：**GTK4 前端在 macOS 上首次完整链接成功**（`gtk4/desmume`，`--help` 正常）；
   切换到 `-Dfrontend-gtk=gtk3` 后 GTK3 也 `242/242` 链接成功、`--help` 打印版本号。
 - 两个控制台 TU 在各自 meson 真实参数下零告警。
+
+---
+
+### P14：录像（File → Record video/audio，2026-11-29）
+
+**目标**：GTK3 的三种录像机在 GTK4 里一个都没有：FFmpeg 录像（编码器/容器/布局对话框）、
+x264 无损视频、FLAC 音频。§1.1 的"截图、录像（x264 / FLAC / FFmpeg）、录音"因此一直缺一项。
+本轮把三条路径一起补齐，`[Recording]` 段与 GTK3 同名同键，两个前端可互读 `config.cfg`。
+
+| 路径 | 改动 |
+|---|---|
+| `gtk4/emulation.{h,cpp}` | 录像桥接：`desmume_emu_record_start_ffmpeg/x264/flac`、`_stop`、`_active`、`_take_failure`、`_encoders`（容器相关的编码器列表）、`_output_size`、`_ffmpeg_available`；`DesmumeRecordSettings`/`DesmumeRecordEncoder`/`DesmumeRecordLayout` 让 GTK 层不 include `avout_ffmpeg.h` |
+| `gtk4/emulation.cpp` | (1) `RecordDriver : BaseDriver` 在 `desmume_emu_init()` 里装上，`AVI_SoundUpdate()` 把每个音频块转给 FLAC/FFmpeg，`AVI_IsRecording()` 报告录制状态（核心据此跳过 frameskip，否则录出来的视频会掉帧）；(2) `record_capture_frame()` 挂在 `present_current_frame()` 的 GPU 阶段之前，FFmpeg 收 BGRA8888、x264 收 `masterNativeBuffer16`；(3) "Include video filter" 为假而 CPU 滤镜又在跑时，用 `sRecordRawFrame` 重新转换一帧原始画面，避免录到滤镜输出 |
+| `gtk4/configdialog.cpp` | `desmume_config_avi_directory()`：录屏文件对话框从 Path Settings > AVI files 起步 |
+| `gtk4/main.cpp` | 异步设置窗（容器/两个编码器/码率/布局/交换/间隙/旋转/滤镜开关/输出尺寸预览）、`app.record-video` / `record-x264` / `record-flac` / `record-stop` 四个 action、`RecordUpdateActions()` 的"一次只录一个"状态、500 ms 看门狗处理录制中途失败并恢复菜单 |
+| `gtk4/menu.ui` | File 菜单新增「Record _video/audio」：「Record _video (FFmpeg)…」「_Stop recording」与旧录像机子菜单（H.264 / FLAC），与 GTK3 同名 |
+| `gtk4/meson.build` | 编入共享的 `avout_pipe_base/x264/flac`；`ffmpeg_recording` 为真时再加 `avout_ffmpeg.cpp` 与 libav* 依赖（与 GTK3 target 一致） |
+
+**设计要点**：
+- **没有嵌套主循环**：GTK3 用 `gtk_dialog_run()` 串起"设置窗 → 文件选择 → 开始录制"，
+  GTK4 拆成三步：设置窗（普通 `GtkWindow` + 模态）→ `GtkFileDialog.save()` 异步回调 →
+  `RecordStartChosenFile()`。中间状态放在堆上的 `RecordPending`，窗口关掉也不会丢。
+- **暂停语义**：打开设置窗前暂停模拟，`Start`/`Cancel`/文件选择取消都会按"原本是否在跑"恢复；
+  录制只有在模拟运行时才产帧，所以开始录制后一定要恢复，不能像 GTK3 那样留在暂停态。
+- **帧在哪一层录**：挂在 GPU 滤镜之前，与 GTK3 的 WebGPU presenter 读 `VideoFilter` 目标缓冲
+  是同一个源；布局/间隙/旋转交给 `FFmpegRecorder::composedSize()` 与共享的排列代码，
+  对话窗里的 "Output: W×H" 就是它的返回值。
+- **编码器默认值**：沿用 GTK3 的规则——空字符串表示用户显式选过 None；找不到保存的名字时退回
+  `libx264` / `aac`，视频再退到第一个软件编码器（硬件编码器的设备可能不存在）。
+
+**验证**（Arch/WSL，无 libav 开发包的构建）：
+- `ninja gtk4/desmume` 通过；`main.cpp` / `emulation.cpp` 零新增告警（只剩既有的
+  `gtk_css_provider_load_from_data` 弃用提示）；`gtk4-builder-tool validate menu.ui` 通过
+- 独立测试台（链接 `emulation.cpp.o` + `libdesmume.a`，不建窗口，用合成的最小 NDS ROM
+  跑 70 帧，音频块直接喂给 `driver->AVI_SoundUpdate()`）：
+  - FLAC：`out.flac` 220648 samples / 44100 Hz / 2ch，`flac -t` 通过；
+  - x264：x264 收到 `raw 256x384p @ 60/1`，证明帧钩子与尺寸正确（本机 x264 未编入
+    swscale，编码器自己退出，与前端无关）；
+  - `desmume_emu_record_active()` 与 `driver->AVI_IsRecording()` 在录制期间均为 1，`_stop` 后为 0。
+- 带 ROM 启动 8 秒冒烟（WSLg）：无 GTK 警告、无崩溃，菜单模型加载正常。
+- `-DHAVE_FFMPEG_RECORD -fsyntax-only` 单独过了一遍 `emulation.cpp`，FFmpeg 分支零错误
+  （本机没有 libav，整条 FFmpeg 路径只做了语法与 API 核对）。
+
+**未做 / 已知边界**：
+- **FFmpeg 录像没有在启用 `ffmpeg-recording` 的构建里跑过**：本机没有 libavcodec 等开发包，
+  真机验收需要一台装了 ffmpeg 开发包的机器（`-Dffmpeg-recording=true`）：录一段带音频的
+  `.mp4`，确认过滤器放大后尺寸、布局/旋转与画面一致。
+- 录像对话框没有在真实显示器上点过（无 X/Wayland 交互工具）；渲染后的控件树靠编译与
+  `menu.ui` 校验保证。
+- 官方 GTK4 前端仍没有 HUD/OSD（§6.4 的 GPU OSD 单列任务），所以录像里的 "Lua and OSD"
+  目前只有 Lua 控制台从 CPU 帧画出来的内容，没有 AGG HUD。
 
 ---
 
