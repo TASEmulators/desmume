@@ -145,7 +145,9 @@ public:
 	//
 	// `width`/`height` are physical pixels, `scale` the integer buffer scale of
 	// the parent surface (>= 1); `x`/`y` are in the parent surface's coordinate
-	// space, which on Wayland is logical pixels.
+	// space, which on Wayland is logical pixels. A fractional output scale is
+	// rounded up by the frontend: the presenter then renders a supersampled
+	// buffer and the compositor downsamples it to the real scale.
 	virtual void setClientSize(int width, int height, int scale)
 	{
 		(void)width; (void)height; (void)scale;

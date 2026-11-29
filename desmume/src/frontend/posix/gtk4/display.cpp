@@ -243,6 +243,45 @@ frame_height(const DesmumeDisplay *self)
 	return self->frame_h > 0 ? (double)self->frame_h : DESMUME_NDS_H;
 }
 
+/* The integer buffer scale a native child surface is sized with. GDK knows the
+ * real scale of the surface, which can be fractional (1.25, 1.5, ...), while
+ * the protocol only takes integers for wl_surface.set_buffer_scale(). Round
+ * that up: a 1.5x output gets a 2x buffer that the compositor downsamples,
+ * which keeps the overlay on the native path and gives the filter chain a
+ * sharper source than rendering at 1x and letting the compositor upscale.
+ * Rendering below the output scale is what the fallback used to avoid; the
+ * supersampled buffer is the deliberate trade instead. */
+static int
+display_scale_factor(GtkWidget *widget)
+{
+	int scale = MAX(1, gtk_widget_get_scale_factor(widget));
+
+#if GTK_CHECK_VERSION(4, 12, 0)
+	GtkRoot *root = gtk_widget_get_root(widget);
+
+	if ((root != NULL) && GTK_IS_NATIVE(root))
+	{
+		GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(root));
+
+		if (surface != NULL)
+		{
+			/* The epsilon keeps a 2.0 that arrived as 2.0000001 from
+			 * rounding up to 3. Take the larger of the two: if GDK's
+			 * integer factor is ahead of the surface scale (a scale
+			 * transition in flight), staying at the larger buffer avoids
+			 * rendering below the output resolution. */
+			const double surface_scale = gdk_surface_get_scale(surface);
+			if (surface_scale > 0.0)
+			{
+				scale = MAX(scale, (int)ceil(surface_scale - 1e-6));
+			}
+		}
+	}
+#endif
+
+	return scale;
+}
+
 /* The shared layout code speaks its own enum so it does not have to know about
  * GTK; the two have to stay in lockstep. */
 static_assert((int)DESMUME_LAYOUT_VERTICAL == (int)WGPU_PRESENT_LAYOUT_VERTICAL &&
@@ -665,9 +704,15 @@ begin_x11_overlay(DesmumeDisplay *self)
 		return FALSE;
 	}
 
-	const int scale = MAX(1, gtk_widget_get_scale_factor(widget));
+	const int scale = display_scale_factor(widget);
+	// gdk_x11_display_get_xdisplay() / gdk_x11_surface_get_xid() are deprecated
+	// in GTK 4.18 (the X11 accessors moved), but the project still supports
+	// GTK 4.10 and the functions are fully functional; keep the warnings out of
+	// the build without adding a version gate at every call site.
+	G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 	Display *xdisplay = gdk_x11_display_get_xdisplay(display);
 	const unsigned long parent = (unsigned long)gdk_x11_surface_get_xid(surface);
+	G_GNUC_END_IGNORE_DEPRECATIONS
 	if (!self->wgpu_display->beginX11Child(
 	        xdisplay, parent, x * scale, y * scale,
 	        desmume_emu_get_presentation_backend()))
@@ -787,8 +832,10 @@ update_native_overlay(DesmumeDisplay *self, int width, int height,
 	if (GDK_IS_X11_DISPLAY(display))
 	{
 		x11 = TRUE;
+		G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 		native_display = gdk_x11_display_get_xdisplay(display);
 		parent_window = (unsigned long)gdk_x11_surface_get_xid(surface);
+		G_GNUC_END_IGNORE_DEPRECATIONS
 	}
 #endif
 
@@ -852,7 +899,9 @@ update_native_overlay(DesmumeDisplay *self, int width, int height,
 		return FALSE;
 	}
 
-	*scale = MAX(1, gtk_widget_get_scale_factor(widget));
+	/* Integer buffer scale; a fractional output is rounded up and the
+	 * compositor downsamples the supersampled buffer (display_scale_factor). */
+	*scale = display_scale_factor(widget);
 	self->wgpu_display->setClientSize(width * *scale, height * *scale, *scale);
 	self->wgpu_display->setClientPosition(
 		x11 ? x * *scale : x, x11 ? y * *scale : y);
@@ -1168,8 +1217,9 @@ desmume_display_get_target_size(DesmumeDisplay *self, int *width, int *height)
 	compute_geometry(self, widget_w, widget_h, &g);
 
 	/* Widget sizes are logical pixels; the frame lands on the surface, whose
-	 * buffers are device pixels. */
-	const int scale_factor = gtk_widget_get_scale_factor(widget);
+	 * buffers are device pixels. A fractional output uses the rounded-up
+	 * integer scale, matching the native overlay's buffer. */
+	const int scale_factor = display_scale_factor(widget);
 	const double device_scale = (scale_factor > 0) ? (double)scale_factor : 1.0;
 
 	double best_w = 0.0;

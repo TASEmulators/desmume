@@ -80,9 +80,10 @@ public:
 	bool matches(void *display, void *surface) const;
 
 	// Wayland reports the size asynchronously through xdg_surface.configure(),
-	// so the frontend has to push it in. `scale` is the integer GDK buffer
-	// scale; the subsurface uses it so that its physical buffer size matches
-	// the parent's logical size. X11 needs neither and keeps the no-ops.
+	// so the frontend has to push it in. `scale` is GDK's buffer scale rounded
+	// up to an integer: on a fractional output (1.5x) the subsurface gets a 2x
+	// buffer and the compositor downsamples it. X11 needs neither and keeps
+	// the no-ops.
 	void setClientSize(int width, int height, int scale) override;
 
 	// Position of the drawing area inside GDK's top-level wl_surface. GDK's
