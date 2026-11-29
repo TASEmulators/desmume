@@ -35,6 +35,10 @@ char *desmume_config_rom_directory(desmume::config::Config *config);
  * import/export, else the home folder).  Owned string. */
 char *desmume_config_sram_directory(desmume::config::Config *config);
 
+/* Folder the record dialogs start in (Path Settings > AVI files, else the home
+ * folder).  Owned string. */
+char *desmume_config_avi_directory(desmume::config::Config *config);
+
 /* Remember the folder of a ROM that was just opened, when Path Settings has
  * "Remember the folder of the last opened ROM" enabled. */
 void desmume_config_note_rom_dir(desmume::config::Config *config,

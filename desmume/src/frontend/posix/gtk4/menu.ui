@@ -179,6 +179,34 @@
         </item>
       </section>
       <section>
+        <submenu>
+          <attribute name='label' translatable='yes'>Record _video/audio</attribute>
+          <section>
+            <item>
+              <attribute name='label' translatable='yes'>Record _video (FFmpeg)…</attribute>
+              <attribute name='action'>app.record-video</attribute>
+            </item>
+            <item>
+              <attribute name='label' translatable='yes'>_Stop recording</attribute>
+              <attribute name='action'>app.record-stop</attribute>
+            </item>
+          </section>
+          <submenu>
+            <attribute name='label' translatable='yes'>_Old recorders</attribute>
+            <section>
+              <item>
+                <attribute name='label' translatable='yes'>Record lossless H._264 (video only)…</attribute>
+                <attribute name='action'>app.record-x264</attribute>
+              </item>
+              <item>
+                <attribute name='label' translatable='yes'>Record _FLAC (audio only)…</attribute>
+                <attribute name='action'>app.record-flac</attribute>
+              </item>
+            </section>
+          </submenu>
+        </submenu>
+      </section>
+      <section>
         <item>
           <attribute name='label' translatable='yes'>_Quit</attribute>
           <attribute name='action'>app.quit</attribute>

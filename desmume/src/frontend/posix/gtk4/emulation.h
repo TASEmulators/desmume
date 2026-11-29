@@ -425,6 +425,79 @@ void desmume_emu_set_wifi_config(gboolean enabled, gboolean compatibility_mode,
 gboolean desmume_emu_set_mic_config(int mode, const char *sample_file);
 
 
+/* ---- recording (P14: File > Record) ---------------------------------- */
+
+/* Screen arrangement of the recorded video.  Values and order match GTK3's
+ * FFmpegScreenLayout, and the config stores them as-is. */
+typedef enum
+{
+	DESMUME_RECORD_LAYOUT_VERTICAL = 0,   /* main above touch (swap reverses) */
+	DESMUME_RECORD_LAYOUT_HORIZONTAL = 1, /* main beside touch (swap reverses) */
+	DESMUME_RECORD_LAYOUT_SINGLE = 2      /* one screen; swap picks the touch */
+} DesmumeRecordLayout;
+
+/* One encoder the FFmpeg build can use with the chosen container. */
+typedef struct
+{
+	char *name;      /* avcodec name to store in the config, e.g. "libx264" */
+	char *label;     /* "<name> - <long name> [Hardware]" for a drop-down */
+	gboolean hardware;
+} DesmumeRecordEncoder;
+
+/* Encoders usable with `container` ("mp4" or "matroska"); `audio` selects the
+ * audio list. Returns a NULL-terminated array, or NULL in a build without
+ * HAVE_FFMPEG_RECORD. Release it with desmume_emu_record_encoders_free(). */
+DesmumeRecordEncoder *desmume_emu_record_encoders(const char *container,
+                                                  gboolean audio,
+                                                  int *count);
+void desmume_emu_record_encoders_free(DesmumeRecordEncoder *encoders);
+
+/* Whether this build has the FFmpeg recorder at all.  Without it only the old
+ * x264/FLAC recorders exist, like GTK3's "Old recorders" section. */
+gboolean desmume_emu_record_ffmpeg_available(void);
+
+/* Everything the FFmpeg dialog collects.  Strings are borrowed; NULL or ""
+ * for `video_encoder`/`audio_encoder` means that stream is not recorded. */
+typedef struct
+{
+	const char *video_encoder;
+	const char *audio_encoder;
+	const char *container;
+	int video_bitrate_kbps;
+	int audio_bitrate_kbps;
+	gboolean filtered;      /* record the CPU-filtered frame, like GTK3 */
+	int layout;             /* DesmumeRecordLayout */
+	gboolean swap_screens;
+	int screen_gap;         /* source pixels, both screens */
+	int rotation;           /* 0, 90, 180 or 270 degrees */
+} DesmumeRecordSettings;
+
+/* Start one of the three recorders; all return FALSE and set *error_message
+ * (owned) when the recorder cannot start.  A recording already in progress is
+ * reported the same way rather than being replaced.  The recorder stays active
+ * until desmume_emu_record_stop(). */
+gboolean desmume_emu_record_start_ffmpeg(const char *path,
+                                         const DesmumeRecordSettings *settings,
+                                         char **error_message);
+gboolean desmume_emu_record_start_x264(const char *path, char **error_message);
+gboolean desmume_emu_record_start_flac(const char *path, char **error_message);
+
+/* Stop whatever is recording.  If the FFmpeg recorder failed while running or
+ * while writing the trailer, *error_message receives an owned explanation --
+ * the file may then be incomplete. */
+void desmume_emu_record_stop(char **error_message);
+
+gboolean desmume_emu_record_active(void);
+
+/* Runtime failure report for the frame-loop watchdog.  Returns TRUE once per
+ * failure, stores the reason in *error_message and stops the recorder. */
+gboolean desmume_emu_record_take_failure(char **error_message);
+
+/* Output size of a recording with `settings`, i.e. the two screens arranged as
+ * requested.  The dialog shows this before the file is chosen. */
+void desmume_emu_record_output_size(const DesmumeRecordSettings *settings,
+                                    int *width, int *height);
+
 /* Keyvals use the GTK3 default keymap.  Touch coordinates are in NDS logical
  * space (0..255 / 0..191), exactly what DesmumeDisplay's signals emit.
  *

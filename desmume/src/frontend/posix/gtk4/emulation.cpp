@@ -54,8 +54,14 @@
 #ifdef HAVE_JIT
 #include "arm_jit.h"
 #endif
+#include "driver.h"
 #include "../shared/sndsdl.h"
 #include "../shared/ctrlssdl.h"
+#include "../shared/avout_x264.h"
+#include "../shared/avout_flac.h"
+#ifdef HAVE_FFMPEG_RECORD
+#include "../shared/avout_ffmpeg.h"
+#endif
 #include "../shared/desmume_config.h"
 #include "../../shared/ram_debug_core.h"
 #include "filter/videofilter.h"
@@ -663,6 +669,56 @@ static int sCpuFilterType = VideoFilterTypeID_None;
 static int sCpuFilterThreads = 0;   /* configured value; 0 = automatic */
 static int sCpuFilterSrcWidth = 0;
 static int sCpuFilterSrcHeight = 0;
+
+/* -------------------------------------------------------- recording (P14)
+ *
+ * The core hands audio to whichever BaseDriver is installed, so a driver
+ * subclass does the sound half of the recording exactly the way GTK3's
+ * GtkDriver does.  The video half is hooked into present_current_frame()
+ * before the GPU stage, so both the filtered frame GTK3 would record and the
+ * screen arrangement (layout/gap/rotation) come out identical. */
+static AVOutX264 sAvoutX264;
+static AVOutFlac sAvoutFlac;
+#ifdef HAVE_FFMPEG_RECORD
+static AVOutFFmpeg sAvoutFFmpeg;
+#endif
+/* Record the CPU-filtered frame instead of the raw core frame; mirrors GTK3's
+ * "Include video filter" check box. */
+static bool sRecordFiltered = true;
+/* Scratch conversion used when an unfiltered recording runs while a CPU filter
+ * is active (the filter has already consumed the plain frame). */
+static std::vector<u32> sRecordRawFrame;
+
+class RecordDriver : public BaseDriver
+{
+public:
+	/* The core asks this before dropping a frame, so reporting the recording
+	 * state keeps frameskip from punching holes in the captured video (and
+	 * keeps SPU mixing the samples the recorders need). */
+	bool AVI_IsRecording() override
+	{
+		bool recording = (sAvoutX264.isRecording() || sAvoutFlac.isRecording());
+#ifdef HAVE_FFMPEG_RECORD
+		recording = recording || sAvoutFFmpeg.isRecording();
+#endif
+		return recording;
+	}
+
+	void AVI_SoundUpdate(void *soundData, int soundLen) override
+	{
+		if ((soundData == NULL) || (soundLen <= 0))
+		{
+			return;
+		}
+
+		sAvoutFlac.updateAudio(soundData, soundLen);
+#ifdef HAVE_FFMPEG_RECORD
+		sAvoutFFmpeg.updateAudio(soundData, soundLen);
+#endif
+	}
+};
+
+static RecordDriver sRecordDriver;
 
 static void
 release_cpu_filter(void)
@@ -2238,6 +2294,12 @@ desmume_emu_init(void)
 	 * idempotent and also covers a headless start with no UI. */
 	build_3d_renderer_list();
 
+	/* The core writes each emulated audio block through the BaseDriver hook;
+	 * this subclass forwards it to the recorders (GTK3's GtkDriver does the
+	 * same).  Until now the default stub driver was installed, which drops the
+	 * samples, so this has to happen before NDS_Init() starts producing them. */
+	driver = &sRecordDriver;
+
 	/* NDS_Init() -> MMU_Init() -> Mic_Init() opens an SDL audio stream.  SDL
 	 * installs SIGINT/SIGTERM handlers by default and turns them into an
 	 * SDL_QUIT event; this frontend has no SDL event loop, so Ctrl+C would be
@@ -2310,6 +2372,10 @@ desmume_emu_shutdown(void)
 {
 	execute = false;
 	sRunning = FALSE;
+
+	/* Finalize any open recording before the GPU and the sound core go away;
+	 * otherwise the encoder threads would be reading freed buffers. */
+	desmume_emu_record_stop(NULL);
 
 	release_gpu_filter();
 	release_cpu_filter();
@@ -2719,6 +2785,436 @@ run_cpu_filter(const NDSDisplayInfo &info, size_t width, size_t height,
 	return frame;
 }
 
+/* ------------------------------------------------------------------ record */
+
+/* Size of the stacked source frame the recorder captures: the CPU filter
+ * output when asked for and available, otherwise the core frame (256x384, or
+ * the custom size the GPU produced).  Same rule as GTK3's RecordAV_SourceSize. */
+static void
+record_source_size(bool filtered, int *width, int *height)
+{
+	if (filtered && (sCpuFilter != NULL))
+	{
+		const int dst_width = (int)sCpuFilter->GetDstWidth();
+		const int dst_height = (int)sCpuFilter->GetDstHeight();
+		if ((dst_width > 0) && (dst_height > 0))
+		{
+			*width = dst_width;
+			*height = dst_height;
+			return;
+		}
+	}
+
+	int source_width = 0;
+	int source_height = 0;
+	if (GPU != NULL)
+	{
+		const NDSDisplayInfo &info = GPU->GetDisplayInfo();
+		source_width = (int)info.customWidth;
+		source_height = (int)(info.customHeight * 2);
+	}
+
+	if (source_width <= 0)
+	{
+		source_width = 256;
+	}
+	if (source_height <= 0)
+	{
+		source_height = 384;
+	}
+
+	*width = source_width;
+	*height = source_height;
+}
+
+gboolean
+desmume_emu_record_ffmpeg_available(void)
+{
+#ifdef HAVE_FFMPEG_RECORD
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+void
+desmume_emu_record_encoders_free(DesmumeRecordEncoder *encoders)
+{
+	if (encoders == NULL)
+	{
+		return;
+	}
+
+	for (DesmumeRecordEncoder *entry = encoders; entry->name != NULL; ++entry)
+	{
+		g_free(entry->name);
+		g_free(entry->label);
+	}
+	g_free(encoders);
+}
+
+#ifdef HAVE_FFMPEG_RECORD
+static DesmumeRecordEncoder *
+build_encoder_array(const std::vector<FFmpegEncoderInfo> &encoders, int *count)
+{
+	if (count != NULL)
+	{
+		*count = (int)encoders.size();
+	}
+
+	DesmumeRecordEncoder *list = g_new0(DesmumeRecordEncoder, encoders.size() + 1);
+	for (size_t i = 0; i < encoders.size(); ++i)
+	{
+		list[i].name = g_strdup(encoders[i].name.c_str());
+		list[i].label = g_strdup(FFmpegRecorder::encoderLabel(encoders[i]).c_str());
+		list[i].hardware = encoders[i].hardware ? TRUE : FALSE;
+	}
+
+	return list;
+}
+#endif
+
+DesmumeRecordEncoder *
+desmume_emu_record_encoders(const char *container, gboolean audio, int *count)
+{
+	if (count != NULL)
+	{
+		*count = 0;
+	}
+
+#ifdef HAVE_FFMPEG_RECORD
+	const std::string name = ((container != NULL) && (*container != '\0'))
+		? container : std::string("matroska");
+
+	return audio ? build_encoder_array(FFmpegRecorder::audioEncoders(name), count)
+	             : build_encoder_array(FFmpegRecorder::videoEncoders(name), count);
+#else
+	(void)container;
+	(void)audio;
+	return NULL;
+#endif
+}
+
+void
+desmume_emu_record_output_size(const DesmumeRecordSettings *settings,
+                               int *width, int *height)
+{
+	int out_width = 256;
+	int out_height = 384;
+
+	if (settings != NULL)
+	{
+		int source_width = 0;
+		int source_height = 0;
+		record_source_size(settings->filtered != FALSE,
+		                   &source_width, &source_height);
+
+#ifdef HAVE_FFMPEG_RECORD
+		FFmpegRecorder::composedSize(source_width, source_height,
+		                             settings->layout,
+		                             settings->swap_screens != FALSE,
+		                             settings->screen_gap,
+		                             settings->rotation,
+		                             &out_width, &out_height);
+#else
+		out_width = source_width;
+		out_height = source_height;
+#endif
+	}
+
+	if (width != NULL)
+	{
+		*width = out_width;
+	}
+	if (height != NULL)
+	{
+		*height = out_height;
+	}
+}
+
+gboolean
+desmume_emu_record_start_ffmpeg(const char *path,
+                                const DesmumeRecordSettings *settings,
+                                char **error_message)
+{
+	if (error_message != NULL)
+	{
+		*error_message = NULL;
+	}
+
+#ifdef HAVE_FFMPEG_RECORD
+	if ((path == NULL) || (*path == '\0') || (settings == NULL))
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup("No output file was selected.");
+		}
+		return FALSE;
+	}
+
+	if (desmume_emu_record_active())
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup("A recording is already in progress.");
+		}
+		return FALSE;
+	}
+
+	FFmpegRecordConfig config;
+	config.videoEncoder = (settings->video_encoder != NULL)
+		? settings->video_encoder : "";
+	config.audioEncoder = (settings->audio_encoder != NULL)
+		? settings->audio_encoder : "";
+	config.container = ((settings->container != NULL) && (*settings->container != '\0'))
+		? settings->container : "matroska";
+	config.videoBitrateKbps = settings->video_bitrate_kbps;
+	config.audioBitrateKbps = settings->audio_bitrate_kbps;
+	config.layout = settings->layout;
+	config.swapScreens = (settings->swap_screens != FALSE);
+	config.screenGap = settings->screen_gap;
+	config.rotation = settings->rotation;
+
+	int source_width = 0;
+	int source_height = 0;
+	record_source_size(settings->filtered != FALSE, &source_width, &source_height);
+
+	FFmpegRecorder::composedSize(source_width, source_height,
+	                             config.layout, config.swapScreens,
+	                             config.screenGap, config.rotation,
+	                             &config.width, &config.height);
+
+	if (!sAvoutFFmpeg.begin(path, config))
+	{
+		if (error_message != NULL)
+		{
+			const std::string error = sAvoutFFmpeg.lastError();
+			*error_message = g_strdup(error.empty() ? "Unknown error." : error.c_str());
+		}
+		sAvoutFFmpeg.clearFailure();
+		return FALSE;
+	}
+
+	sRecordFiltered = (settings->filtered != FALSE);
+	sRecordRawFrame.clear();
+	return TRUE;
+#else
+	(void)path;
+	(void)settings;
+
+	if (error_message != NULL)
+	{
+		*error_message = g_strdup(
+			"This build was configured without FFmpeg recording support.");
+	}
+	return FALSE;
+#endif
+}
+
+gboolean
+desmume_emu_record_start_x264(const char *path, char **error_message)
+{
+	if (error_message != NULL)
+	{
+		*error_message = NULL;
+	}
+
+	if ((path == NULL) || (*path == '\0'))
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup("No output file was selected.");
+		}
+		return FALSE;
+	}
+
+	if (desmume_emu_record_active())
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup("A recording is already in progress.");
+		}
+		return FALSE;
+	}
+
+	if (!sAvoutX264.begin(path))
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup_printf("Unable to record video to '%s'.", path);
+		}
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+gboolean
+desmume_emu_record_start_flac(const char *path, char **error_message)
+{
+	if (error_message != NULL)
+	{
+		*error_message = NULL;
+	}
+
+	if ((path == NULL) || (*path == '\0'))
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup("No output file was selected.");
+		}
+		return FALSE;
+	}
+
+	if (desmume_emu_record_active())
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup("A recording is already in progress.");
+		}
+		return FALSE;
+	}
+
+	if (!sAvoutFlac.begin(path))
+	{
+		if (error_message != NULL)
+		{
+			*error_message = g_strdup_printf("Unable to record audio to '%s'.", path);
+		}
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+void
+desmume_emu_record_stop(char **error_message)
+{
+	if (error_message != NULL)
+	{
+		*error_message = NULL;
+	}
+
+	sAvoutX264.end();
+	sAvoutFlac.end();
+	sRecordRawFrame.clear();
+
+#ifdef HAVE_FFMPEG_RECORD
+	sAvoutFFmpeg.end();
+
+	/* A failure that only shows up while the trailer is written (a codec the
+	 * muxer accepted at header time but cannot finalize) is visible here for
+	 * the first time; report it instead of dropping it. */
+	if (sAvoutFFmpeg.hasFailed())
+	{
+		if (error_message != NULL)
+		{
+			const std::string error = sAvoutFFmpeg.lastError();
+			*error_message = g_strdup(error.empty() ? "Unknown error." : error.c_str());
+		}
+		sAvoutFFmpeg.clearFailure();
+	}
+#endif
+
+	sRecordFiltered = true;
+}
+
+gboolean
+desmume_emu_record_active(void)
+{
+#ifdef HAVE_FFMPEG_RECORD
+	if (sAvoutFFmpeg.isRecording())
+	{
+		return TRUE;
+	}
+#endif
+	return (sAvoutX264.isRecording() || sAvoutFlac.isRecording()) ? TRUE : FALSE;
+}
+
+gboolean
+desmume_emu_record_take_failure(char **error_message)
+{
+	if (error_message != NULL)
+	{
+		*error_message = NULL;
+	}
+
+#ifdef HAVE_FFMPEG_RECORD
+	if (!sAvoutFFmpeg.hasFailed())
+	{
+		return FALSE;
+	}
+
+	const std::string error = sAvoutFFmpeg.lastError();
+	sAvoutFFmpeg.end();
+	sAvoutFFmpeg.clearFailure();
+	sRecordFiltered = true;
+	sRecordRawFrame.clear();
+
+	if (error_message != NULL)
+	{
+		*error_message = g_strdup(error.empty() ? "Unknown error." : error.c_str());
+	}
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+/* Feed the pre-GPU frame to the active recorder.  `stage_data` is the
+ * BGRA8888 frame the GPU stage is about to consume, i.e. the CPU filter output
+ * when a filter is selected.  The x264 pipe always records the core's native
+ * 15-bit buffer, exactly like GTK3. */
+static void
+record_capture_frame(const NDSDisplayInfo &info, const guchar *stage_data,
+                     int stage_width, int stage_height)
+{
+	const gboolean want_x264 = sAvoutX264.isRecording();
+#ifdef HAVE_FFMPEG_RECORD
+	const gboolean want_ffmpeg = sAvoutFFmpeg.isRecording() && sAvoutFFmpeg.hasVideo();
+#else
+	const gboolean want_ffmpeg = FALSE;
+#endif
+
+	if (!want_x264 && !want_ffmpeg)
+	{
+		return;
+	}
+
+	if (want_x264 && (info.masterNativeBuffer16 != NULL))
+	{
+		sAvoutX264.updateVideo(info.masterNativeBuffer16);
+	}
+
+#ifdef HAVE_FFMPEG_RECORD
+	if (want_ffmpeg)
+	{
+		const guchar *data = stage_data;
+		int width = stage_width;
+		int height = stage_height;
+
+		if (!sRecordFiltered && (sCpuFilterType != VideoFilterTypeID_None))
+		{
+			/* The filter has already replaced the plain frame in its own
+			 * buffer, so convert the core frame again for this recording. */
+			const size_t pixel_count = (size_t)info.customWidth *
+			                           (size_t)info.customHeight * 2;
+			sRecordRawFrame.resize(pixel_count);
+			convert_frame_to_bgra(info, sRecordRawFrame.data(), pixel_count);
+			data = (const guchar *)sRecordRawFrame.data();
+			width = (int)info.customWidth;
+			height = (int)info.customHeight * 2;
+		}
+
+		if (data != NULL)
+		{
+			sAvoutFFmpeg.updateVideo(data, width, height,
+			                         FFmpegCaptureFormat_BGRA8888);
+		}
+	}
+#endif
+}
+
 /* Ceiling for the filtered frame.  Its pixels travel back to the CPU every
  * tick, so a 4K full-screen window would move ~66 MB per frame while the
  * extra detail is invisible on top of a 256x192 source; the size is scaled
@@ -2955,6 +3451,10 @@ present_current_frame(void)
 	{
 		convert_done = g_get_monotonic_time();
 	}
+
+	/* Recording sees the same frame the GPU stage is about to consume, which is
+	 * the CPU filter output when a filter is active (GTK3's filtered mode). */
+	record_capture_frame(info, src_data, out_width, out_height);
 
 	const gint64 gpu_start = profiling ? g_get_monotonic_time() : 0;
 	const gboolean profile_gpu_stage =

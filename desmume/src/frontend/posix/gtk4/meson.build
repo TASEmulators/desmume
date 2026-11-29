@@ -45,6 +45,11 @@ desmume_src = [
   '../shared/file_watcher.cpp',
   # Keyboard/joystick tables and turbo/antipodal logic, shared with GTK3.
   '../shared/ctrlssdl.cpp',
+  # Lossless x264 and FLAC recorders (pipes to the command line tools), shared
+  # with GTK3 and gtk2.
+  '../shared/avout_pipe_base.cpp',
+  '../shared/avout_x264.cpp',
+  '../shared/avout_flac.cpp',
   'config.cpp',
   'configdialog.cpp',
   'display.cpp',
@@ -61,6 +66,20 @@ desmume_src = [
   'tools/luaScriptConsole.cpp',
   'tools/rowmodel.cpp',
 ] + gresource
+
+# FFmpeg recording is optional in the same way as the GTK3 target: without the
+# libav* modules the frontend keeps the x264/FLAC recorders and reports the
+# missing feature from File > Record video.
+if ffmpeg_recording
+  desmume_src += ['../shared/avout_ffmpeg.cpp']
+  gtk_dependencies += [
+    dep_libavcodec,
+    dep_libavformat,
+    dep_libavutil,
+    dep_libswscale,
+    dep_libswresample,
+  ]
+endif
 
 includes = include_directories(
   '../../../../src',

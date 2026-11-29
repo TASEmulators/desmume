@@ -115,6 +115,7 @@ static GMenu *sRecentMenu = NULL;
 
 static void SetRunButton(gboolean running);
 static void SetStatus(const char *text);
+static void RecordUpdateActions(void);
 
 /* Host accessors used by the tool windows (declared in tools.h). */
 desmume::config::Config *
@@ -840,6 +841,9 @@ UpdateRomActions(void)
 			g_simple_action_set_enabled(G_SIMPLE_ACTION(action), has_rom);
 		}
 	}
+
+	/* Recording needs a ROM too, but also depends on whether one is running. */
+	RecordUpdateActions();
 }
 
 static void
@@ -1206,6 +1210,987 @@ static void ActionRun(GSimpleAction *action, GVariant *parameter, gpointer user_
 	SetRunButton(now_running);
 
 	SetStatus(now_running ? "Running" : "Paused");
+}
+
+/* ------------------------------------------------------- recording (P14)
+ *
+ * GTK3 offers three recorders under File > Record video/audio: the FFmpeg one
+ * (encoder/container/layout dialog), and the older x264 and FLAC pipes.  All
+ * three are ported here; the core side lives in emulation.cpp (frame and audio
+ * hooks) so this file only collects settings and file names.
+ *
+ * Dialogs are asynchronous: GTK4 has no nested main loop, so the settings
+ * window is a plain GtkWindow and the file picker runs after it closes.
+ */
+
+typedef enum
+{
+	RECORD_MODE_FFMPEG = 0,
+	RECORD_MODE_X264,
+	RECORD_MODE_FLAC
+} RecordMode;
+
+/* Everything the settings window collected, kept alive until the file picker
+ * and the recorder start have finished. */
+typedef struct
+{
+	RecordMode mode;
+	gboolean resume;      /* emulation was running when the dialog opened */
+	gboolean filtered;
+	gboolean swap;
+	int layout;
+	int gap;
+	int rotation;
+	int video_kbps;
+	int audio_kbps;
+	char *video_encoder;  /* NULL when no video stream is recorded */
+	char *audio_encoder;
+	char *container;      /* "mp4" or "matroska" */
+	char *extension;      /* ".mp4" / ".mkv" / ".flac" */
+} RecordPending;
+
+typedef struct
+{
+	GtkWindow *window;
+	GtkDropDown *container;
+	GtkDropDown *video;
+	GtkDropDown *audio;
+	GtkSpinButton *video_bitrate;
+	GtkSpinButton *audio_bitrate;
+	GtkCheckButton *filtered;
+	GtkDropDown *layout;
+	GtkCheckButton *swap;
+	GtkSpinButton *gap;
+	GtkDropDown *rotation;
+	GtkLabel *size_label;
+	GtkWidget *start_button;
+
+	DesmumeRecordEncoder *videos;
+	DesmumeRecordEncoder *audios;
+	int video_count;
+	int audio_count;
+
+	gboolean updating;
+	gboolean resume;   /* emulation was paused for this dialog */
+} RecordDialog;
+
+static void ActionRecordVideo(GSimpleAction *action, GVariant *parameter,
+                              gpointer user_data);
+
+static void
+RecordPendingFree(RecordPending *pending)
+{
+	if (pending == NULL)
+	{
+		return;
+	}
+	g_free(pending->video_encoder);
+	g_free(pending->audio_encoder);
+	g_free(pending->container);
+	g_free(pending->extension);
+	g_free(pending);
+}
+
+static void
+RecordPendingToSettings(const RecordPending *pending, DesmumeRecordSettings *settings)
+{
+	memset(settings, 0, sizeof(*settings));
+	settings->video_encoder = pending->video_encoder;
+	settings->audio_encoder = pending->audio_encoder;
+	settings->container = pending->container;
+	settings->video_bitrate_kbps = pending->video_kbps;
+	settings->audio_bitrate_kbps = pending->audio_kbps;
+	settings->filtered = pending->filtered;
+	settings->layout = pending->layout;
+	settings->swap_screens = pending->swap;
+	settings->screen_gap = pending->gap;
+	settings->rotation = pending->rotation;
+}
+
+/* Enable only the actions that make sense right now: one recording at a time,
+ * and "Stop recording" only while one is running. */
+static void
+RecordUpdateActions(void)
+{
+	static const char *const start_actions[] =
+	{
+		"record-video", "record-x264", "record-flac"
+	};
+	const gboolean active = desmume_emu_record_active();
+	const gboolean has_rom = desmume_emu_has_rom();
+
+	for (guint i = 0; i < G_N_ELEMENTS(start_actions); ++i)
+	{
+		GAction *action = (pApp != NULL)
+			? g_action_map_lookup_action(G_ACTION_MAP(pApp), start_actions[i])
+			: NULL;
+		if (action != NULL)
+		{
+			g_simple_action_set_enabled(G_SIMPLE_ACTION(action),
+			                            (!active && has_rom) ? TRUE : FALSE);
+		}
+	}
+
+	GAction *stop = (pApp != NULL)
+		? g_action_map_lookup_action(G_ACTION_MAP(pApp), "record-stop") : NULL;
+	if (stop != NULL)
+	{
+		g_simple_action_set_enabled(G_SIMPLE_ACTION(stop), active);
+	}
+}
+
+/* ------------------------------------------------------- record settings UI */
+
+static const char *
+RecordContainerName(const RecordDialog *dialog)
+{
+	return (gtk_drop_down_get_selected(dialog->container) == 1) ? "mp4" : "matroska";
+}
+
+/* Row 0 is "None"; encoder rows start at 1, exactly like GTK3's combo boxes. */
+static gboolean
+RecordHasEncoder(GtkDropDown *dropdown)
+{
+	const guint selected = gtk_drop_down_get_selected(dropdown);
+	return ((selected != GTK_INVALID_LIST_POSITION) && (selected > 0)) ? TRUE : FALSE;
+}
+
+static const char *
+RecordSelectedEncoder(GtkDropDown *dropdown, const DesmumeRecordEncoder *list,
+                      int count)
+{
+	const guint selected = gtk_drop_down_get_selected(dropdown);
+	if ((selected == GTK_INVALID_LIST_POSITION) || (selected == 0))
+	{
+		return NULL;
+	}
+	if ((int)selected - 1 >= count)
+	{
+		return NULL;
+	}
+	return list[selected - 1].name;
+}
+
+static int
+RecordRotationFromSelection(guint selected)
+{
+	static const int rotations[] = { 0, 90, 180, 270 };
+	if (selected >= G_N_ELEMENTS(rotations))
+	{
+		return 0;
+	}
+	return rotations[selected];
+}
+
+static void
+RecordSettingsFromDialog(const RecordDialog *dialog, DesmumeRecordSettings *settings)
+{
+	memset(settings, 0, sizeof(*settings));
+	settings->video_encoder = RecordSelectedEncoder(dialog->video, dialog->videos,
+	                                                dialog->video_count);
+	settings->audio_encoder = RecordSelectedEncoder(dialog->audio, dialog->audios,
+	                                                dialog->audio_count);
+	settings->container = RecordContainerName(dialog);
+	settings->video_bitrate_kbps =
+		gtk_spin_button_get_value_as_int(dialog->video_bitrate);
+	settings->audio_bitrate_kbps =
+		gtk_spin_button_get_value_as_int(dialog->audio_bitrate);
+	settings->filtered = gtk_check_button_get_active(dialog->filtered);
+	settings->layout = (int)gtk_drop_down_get_selected(dialog->layout);
+	settings->swap_screens = gtk_check_button_get_active(dialog->swap);
+	settings->screen_gap = gtk_spin_button_get_value_as_int(dialog->gap);
+	settings->rotation = RecordRotationFromSelection(
+		gtk_drop_down_get_selected(dialog->rotation));
+}
+
+static void
+RecordUpdateDialog(RecordDialog *dialog)
+{
+	if (dialog->updating)
+	{
+		return;
+	}
+
+	const gboolean has_video = RecordHasEncoder(dialog->video);
+	const gboolean has_audio = RecordHasEncoder(dialog->audio);
+	const int layout = (int)gtk_drop_down_get_selected(dialog->layout);
+
+	gtk_widget_set_sensitive(GTK_WIDGET(dialog->video_bitrate), has_video);
+	gtk_widget_set_sensitive(GTK_WIDGET(dialog->audio_bitrate), has_audio);
+	gtk_widget_set_sensitive(GTK_WIDGET(dialog->filtered), has_video);
+	gtk_widget_set_sensitive(GTK_WIDGET(dialog->layout), has_video);
+	gtk_widget_set_sensitive(GTK_WIDGET(dialog->swap), has_video);
+	gtk_widget_set_sensitive(GTK_WIDGET(dialog->rotation), has_video);
+	gtk_widget_set_sensitive(GTK_WIDGET(dialog->gap),
+	                         has_video && (layout != DESMUME_RECORD_LAYOUT_SINGLE));
+	gtk_widget_set_sensitive(dialog->start_button, has_video || has_audio);
+
+	if (!has_video)
+	{
+		gtk_label_set_text(dialog->size_label,
+		                   has_audio ? "Output: audio only"
+		                             : "Output: nothing selected");
+		return;
+	}
+
+	DesmumeRecordSettings settings;
+	RecordSettingsFromDialog(dialog, &settings);
+
+	int width = 0;
+	int height = 0;
+	desmume_emu_record_output_size(&settings, &width, &height);
+
+	char text[64];
+	g_snprintf(text, sizeof(text), "Output: %d x %d", width, height);
+	gtk_label_set_text(dialog->size_label, text);
+}
+
+static void
+RecordDialogChanged(GtkWidget *widget, gpointer user_data)
+{
+	(void)widget;
+	RecordUpdateDialog((RecordDialog *)user_data);
+}
+
+/* GtkDropDown reports a new row through notify::selected (object, pspec,
+ * data), unlike the plain widget signals above. */
+static void
+RecordDialogSelectionChanged(GObject *object, GParamSpec *spec, gpointer user_data)
+{
+	(void)object;
+	(void)spec;
+	RecordUpdateDialog((RecordDialog *)user_data);
+}
+
+static void
+RecordFillEncoderDropdown(GtkDropDown *dropdown, const char *none_label,
+                          const DesmumeRecordEncoder *list, int count,
+                          const char *preferred, const char *fallback,
+                          gboolean prefer_software)
+{
+	GtkStringList *strings = gtk_string_list_new(NULL);
+	gtk_string_list_append(strings, none_label);
+	for (int i = 0; i < count; ++i)
+	{
+		gtk_string_list_append(strings, list[i].label);
+	}
+
+	/* Match GTK3: an empty saved value means "the user picked None"; an
+	 * unknown one falls back to the preferred encoder, then to the fallback
+	 * name, then to the first software encoder (never a hardware one by
+	 * default, since its device may not exist). */
+	guint row = 0;
+	if ((preferred != NULL) && (*preferred != '\0'))
+	{
+		for (int i = 0; i < count; ++i)
+		{
+			if (g_strcmp0(list[i].name, preferred) == 0)
+			{
+				row = (guint)i + 1;
+				break;
+			}
+		}
+
+		if ((row == 0) && (fallback != NULL))
+		{
+			for (int i = 0; i < count; ++i)
+			{
+				if (g_strcmp0(list[i].name, fallback) == 0)
+				{
+					row = (guint)i + 1;
+					break;
+				}
+			}
+		}
+
+		if ((row == 0) && prefer_software)
+		{
+			for (int i = 0; i < count; ++i)
+			{
+				if (!list[i].hardware)
+				{
+					row = (guint)i + 1;
+					break;
+				}
+			}
+		}
+	}
+
+	gtk_drop_down_set_model(dropdown, G_LIST_MODEL(strings));
+	gtk_drop_down_set_selected(dropdown, row);
+	g_object_unref(strings);
+}
+
+static void
+RecordFillEncoders(RecordDialog *dialog, const char *preferred_video,
+                   const char *preferred_audio)
+{
+	dialog->updating = TRUE;
+
+	const char *container = RecordContainerName(dialog);
+
+	desmume_emu_record_encoders_free(dialog->videos);
+	desmume_emu_record_encoders_free(dialog->audios);
+	dialog->videos = desmume_emu_record_encoders(container, FALSE,
+	                                             &dialog->video_count);
+	dialog->audios = desmume_emu_record_encoders(container, TRUE,
+	                                             &dialog->audio_count);
+
+	RecordFillEncoderDropdown(dialog->video, "None (no video)",
+	                          dialog->videos, dialog->video_count,
+	                          preferred_video, "libx264", TRUE);
+	RecordFillEncoderDropdown(dialog->audio, "None (no audio)",
+	                          dialog->audios, dialog->audio_count,
+	                          preferred_audio, "aac", FALSE);
+
+	dialog->updating = FALSE;
+	RecordUpdateDialog(dialog);
+}
+
+static void
+RecordContainerChanged(GObject *object, GParamSpec *spec, gpointer user_data)
+{
+	(void)object;
+	(void)spec;
+	RecordDialog *dialog = (RecordDialog *)user_data;
+	if (dialog->updating)
+	{
+		return;
+	}
+
+	/* Keep the current selections when the new container can hold them. */
+	char *video = g_strdup(RecordSelectedEncoder(dialog->video, dialog->videos,
+	                                             dialog->video_count));
+	char *audio = g_strdup(RecordSelectedEncoder(dialog->audio, dialog->audios,
+	                                             dialog->audio_count));
+	RecordFillEncoders(dialog, video, audio);
+	g_free(video);
+	g_free(audio);
+}
+
+/* ------------------------------------------------------------- starting */
+
+static void
+RecordResumeIfNeeded(const RecordPending *pending)
+{
+	if (pending->resume)
+	{
+		desmume_emu_set_running(TRUE);
+		SetRunButton(TRUE);
+	}
+}
+
+static void
+RecordStartChosenFile(RecordPending *pending, const char *path)
+{
+	char *error = NULL;
+	gboolean ok = FALSE;
+
+	if (pending->mode == RECORD_MODE_FFMPEG)
+	{
+		DesmumeRecordSettings settings;
+		RecordPendingToSettings(pending, &settings);
+		ok = desmume_emu_record_start_ffmpeg(path, &settings, &error);
+	}
+	else if (pending->mode == RECORD_MODE_X264)
+	{
+		ok = desmume_emu_record_start_x264(path, &error);
+	}
+	else
+	{
+		ok = desmume_emu_record_start_flac(path, &error);
+	}
+
+	if (ok)
+	{
+		char *status = g_strdup_printf("Recording to %s", path);
+		SetStatus(status);
+		g_free(status);
+	}
+	else
+	{
+		ShowErrorAlert((error != NULL) ? error : "The recording could not be started.");
+	}
+
+	/* The emulation was paused so the file picker could not run behind a live
+	 * frame loop; a recording only produces frames once it runs again. */
+	RecordResumeIfNeeded(pending);
+
+	g_free(error);
+	RecordUpdateActions();
+}
+
+static void
+OnRecordFileChosen(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	RecordPending *pending = (RecordPending *)user_data;
+
+	if (pWindow == NULL)
+	{
+		RecordPendingFree(pending);
+		return;
+	}
+
+	GError *error = NULL;
+	GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+	if (file == NULL)
+	{
+		if ((error != NULL) &&
+		    !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED))
+		{
+			ShowErrorAlert(error->message);
+		}
+		g_clear_error(&error);
+		RecordResumeIfNeeded(pending);
+		RecordPendingFree(pending);
+		return;
+	}
+
+	char *path = g_file_get_path(file);
+	g_object_unref(file);
+
+	if (path == NULL)
+	{
+		ShowErrorAlert("Only local files can be recorded to.");
+		RecordResumeIfNeeded(pending);
+		RecordPendingFree(pending);
+		return;
+	}
+
+	/* Append the container extension when the picker did not (GTK3 does the
+	 * same for the FFmpeg recorder; the old pipes never append). */
+	if ((pending->extension != NULL) && (pending->mode == RECORD_MODE_FFMPEG))
+	{
+		const size_t length = strlen(path);
+		const size_t ext_length = strlen(pending->extension);
+		if ((length < ext_length) ||
+		    (g_ascii_strcasecmp(path + length - ext_length, pending->extension) != 0))
+		{
+			char *with_extension = g_strconcat(path, pending->extension, NULL);
+			g_free(path);
+			path = with_extension;
+		}
+	}
+
+	RecordStartChosenFile(pending, path);
+	g_free(path);
+	RecordPendingFree(pending);
+}
+
+/* Pause, then ask where the recording goes.  `pending` is consumed. */
+static void
+RecordChooseFile(RecordPending *pending, const char *title, const char *filter_name)
+{
+	GtkFileDialog *dialog = gtk_file_dialog_new();
+	gtk_file_dialog_set_title(dialog, title);
+	gtk_file_dialog_set_accept_label(dialog, "Record");
+
+	GtkFileFilter *filter = gtk_file_filter_new();
+	gtk_file_filter_set_name(filter, filter_name);
+	if (g_strcmp0(pending->extension, ".flac") == 0)
+	{
+		gtk_file_filter_add_pattern(filter, "*.flac");
+	}
+	else
+	{
+		gtk_file_filter_add_pattern(filter, "*.mkv");
+		gtk_file_filter_add_pattern(filter, "*.mp4");
+	}
+	GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+	g_list_store_append(filters, filter);
+	gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+
+	char *directory = desmume_config_avi_directory(pConfig);
+	if (directory != NULL)
+	{
+		GFile *folder = g_file_new_for_path(directory);
+		gtk_file_dialog_set_initial_folder(dialog, folder);
+		g_object_unref(folder);
+		g_free(directory);
+	}
+
+	char *base = desmume_emu_rom_base_name();
+	char *name = g_strdup_printf("%s%s",
+	                             ((base != NULL) && (*base != '\0')) ? base : "desmume",
+	                             (pending->extension != NULL) ? pending->extension : "");
+	gtk_file_dialog_set_initial_name(dialog, name);
+	g_free(name);
+	g_free(base);
+
+	gtk_file_dialog_save(dialog, GTK_WINDOW(pWindow), NULL,
+	                     OnRecordFileChosen, pending);
+
+	g_object_unref(dialog);
+	g_object_unref(filter);
+	g_object_unref(filters);
+}
+
+/* --------------------------------------------------------- settings window */
+
+static void
+RecordDialogStartClicked(GtkButton *button, gpointer user_data)
+{
+	(void)button;
+	RecordDialog *dialog = (RecordDialog *)user_data;
+
+	DesmumeRecordSettings settings;
+	RecordSettingsFromDialog(dialog, &settings);
+
+	if ((settings.video_encoder == NULL) && (settings.audio_encoder == NULL))
+	{
+		ShowErrorAlert("Select at least a video encoder or an audio encoder.");
+		return;
+	}
+
+	RecordPending *pending = g_new0(RecordPending, 1);
+	pending->mode = RECORD_MODE_FFMPEG;
+	pending->resume = dialog->resume;
+	pending->filtered = settings.filtered;
+	pending->swap = settings.swap_screens;
+	pending->layout = settings.layout;
+	pending->gap = settings.screen_gap;
+	pending->rotation = settings.rotation;
+	pending->video_kbps = settings.video_bitrate_kbps;
+	pending->audio_kbps = settings.audio_bitrate_kbps;
+	pending->video_encoder = (settings.video_encoder != NULL)
+		? g_strdup(settings.video_encoder) : NULL;
+	pending->audio_encoder = (settings.audio_encoder != NULL)
+		? g_strdup(settings.audio_encoder) : NULL;
+	pending->container = g_strdup(settings.container);
+
+	const gboolean mp4 = (g_strcmp0(settings.container, "mp4") == 0);
+	pending->extension = g_strdup(mp4 ? ".mp4" : ".mkv");
+
+	/* Remember the choices for the next recording and for GTK3, which reads
+	 * the same [Recording] group. */
+	if (pConfig != NULL)
+	{
+		pConfig->record_video_encoder = (settings.video_encoder != NULL)
+			? std::string(settings.video_encoder) : std::string();
+		pConfig->record_audio_encoder = (settings.audio_encoder != NULL)
+			? std::string(settings.audio_encoder) : std::string();
+		pConfig->record_container = settings.container;
+		pConfig->record_video_bitrate = settings.video_bitrate_kbps;
+		pConfig->record_audio_bitrate = settings.audio_bitrate_kbps;
+		pConfig->record_filtered = settings.filtered;
+		pConfig->record_layout = settings.layout;
+		pConfig->record_swap = settings.swap_screens;
+		pConfig->record_gap = settings.screen_gap;
+		pConfig->record_rotation = settings.rotation;
+		pConfig->save();
+	}
+
+	gtk_window_destroy(dialog->window);
+
+	RecordChooseFile(pending,
+	                 mp4 ? "Save video…" : "Save video…",
+	                 mp4 ? "MP4 video (*.mp4)" : "Matroska video (*.mkv)");
+}
+
+static void
+RecordDialogCancelClicked(GtkButton *button, gpointer user_data)
+{
+	(void)button;
+	RecordDialog *dialog = (RecordDialog *)user_data;
+	gtk_window_destroy(dialog->window);
+}
+
+static void
+RecordDialogFree(gpointer user_data)
+{
+	RecordDialog *dialog = (RecordDialog *)user_data;
+	desmume_emu_record_encoders_free(dialog->videos);
+	desmume_emu_record_encoders_free(dialog->audios);
+	g_free(dialog);
+}
+
+static GtkWidget *
+RecordMakeDropdown(void)
+{
+	GtkWidget *dropdown = gtk_drop_down_new(NULL, NULL);
+	gtk_widget_set_hexpand(dropdown, TRUE);
+	return dropdown;
+}
+
+static void
+ShowRecordDialog(void)
+{
+	if (!desmume_emu_record_ffmpeg_available())
+	{
+		ShowErrorAlert("This build was configured without FFmpeg recording support.\n"
+		               "The old recorders are still available under Old recorders.");
+		return;
+	}
+
+	if (desmume_emu_record_active())
+	{
+		ShowErrorAlert("A recording is already in progress.\n"
+		               "Stop it before starting a new one.");
+		return;
+	}
+
+	RecordDialog *dialog = g_new0(RecordDialog, 1);
+	dialog->resume = desmume_emu_get_running();
+	if (dialog->resume)
+	{
+		desmume_emu_set_running(FALSE);
+		SetRunButton(FALSE);
+	}
+
+	GtkWidget *window = gtk_window_new();
+	dialog->window = GTK_WINDOW(window);
+	gtk_window_set_title(GTK_WINDOW(window), "Record video (FFmpeg)");
+	gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(pWindow));
+	gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+	gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
+	g_object_set_data_full(G_OBJECT(window), "desmume-record-dialog", dialog,
+	                       RecordDialogFree);
+
+	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+	gtk_widget_set_margin_start(box, 16);
+	gtk_widget_set_margin_end(box, 16);
+	gtk_widget_set_margin_top(box, 16);
+	gtk_widget_set_margin_bottom(box, 16);
+
+	GtkWidget *grid = gtk_grid_new();
+	gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+	gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+	gtk_widget_set_hexpand(grid, TRUE);
+
+	int row = 0;
+
+	GtkWidget *container = RecordMakeDropdown();
+	GtkStringList *containers = gtk_string_list_new(NULL);
+	gtk_string_list_append(containers, "Matroska (.mkv)");
+	gtk_string_list_append(containers, "MP4 (.mp4)");
+	gtk_drop_down_set_model(GTK_DROP_DOWN(container), G_LIST_MODEL(containers));
+	g_object_unref(containers);
+	dialog->container = GTK_DROP_DOWN(container);
+
+	dialog->video = GTK_DROP_DOWN(RecordMakeDropdown());
+	dialog->audio = GTK_DROP_DOWN(RecordMakeDropdown());
+
+	dialog->video_bitrate = GTK_SPIN_BUTTON(
+		gtk_spin_button_new_with_range(100, 100000, 100));
+	dialog->audio_bitrate = GTK_SPIN_BUTTON(
+		gtk_spin_button_new_with_range(32, 512, 8));
+
+	dialog->filtered = GTK_CHECK_BUTTON(
+		gtk_check_button_new_with_label("Include video filter, Lua and OSD"));
+	dialog->swap = GTK_CHECK_BUTTON(
+		gtk_check_button_new_with_label("Swap the two screens"));
+
+	dialog->layout = GTK_DROP_DOWN(RecordMakeDropdown());
+	GtkStringList *layouts = gtk_string_list_new(NULL);
+	gtk_string_list_append(layouts, "Vertical (top / bottom)");
+	gtk_string_list_append(layouts, "Horizontal (left / right)");
+	gtk_string_list_append(layouts, "Single screen");
+	gtk_drop_down_set_model(dialog->layout, G_LIST_MODEL(layouts));
+	g_object_unref(layouts);
+
+	dialog->rotation = GTK_DROP_DOWN(RecordMakeDropdown());
+	GtkStringList *rotations = gtk_string_list_new(NULL);
+	gtk_string_list_append(rotations, "0 degrees");
+	gtk_string_list_append(rotations, "90 degrees");
+	gtk_string_list_append(rotations, "180 degrees");
+	gtk_string_list_append(rotations, "270 degrees");
+	gtk_drop_down_set_model(dialog->rotation, G_LIST_MODEL(rotations));
+	g_object_unref(rotations);
+
+	dialog->gap = GTK_SPIN_BUTTON(gtk_spin_button_new_with_range(0, 256, 2));
+
+	dialog->size_label = GTK_LABEL(gtk_label_new("Output: 0 x 0"));
+	gtk_label_set_xalign(dialog->size_label, 0.0f);
+
+	/* Restore the last used settings. */
+	const bool use_mp4 = (pConfig != NULL) && (pConfig->record_container.get() == "mp4");
+	gtk_drop_down_set_selected(dialog->container, use_mp4 ? 1 : 0);
+
+	int layout = (pConfig != NULL) ? pConfig->record_layout.get() : 0;
+	if ((layout < DESMUME_RECORD_LAYOUT_VERTICAL) ||
+	    (layout > DESMUME_RECORD_LAYOUT_SINGLE))
+	{
+		layout = DESMUME_RECORD_LAYOUT_VERTICAL;
+	}
+	gtk_drop_down_set_selected(dialog->layout, (guint)layout);
+
+	int gap = (pConfig != NULL) ? pConfig->record_gap.get() : 0;
+	gap = CLAMP(gap, 0, 256) & ~1;
+	gtk_spin_button_set_value(dialog->gap, (gdouble)gap);
+
+	gtk_spin_button_set_value(dialog->video_bitrate,
+	                          (gdouble)((pConfig != NULL)
+	                                    ? pConfig->record_video_bitrate.get() : 8000));
+	gtk_spin_button_set_value(dialog->audio_bitrate,
+	                          (gdouble)((pConfig != NULL)
+	                                    ? pConfig->record_audio_bitrate.get() : 192));
+
+	gtk_check_button_set_active(dialog->filtered,
+	                            (pConfig != NULL) && pConfig->record_filtered.get());
+	gtk_check_button_set_active(dialog->swap,
+	                            (pConfig != NULL) && pConfig->record_swap.get());
+
+	int rotation = (pConfig != NULL) ? pConfig->record_rotation.get() : 0;
+	guint rotation_row = 0;
+	switch (rotation)
+	{
+		case 90:  rotation_row = 1; break;
+		case 180: rotation_row = 2; break;
+		case 270: rotation_row = 3; break;
+		default:  rotation_row = 0; break;
+	}
+	gtk_drop_down_set_selected(dialog->rotation, rotation_row);
+
+	gtk_widget_set_tooltip_text(GTK_WIDGET(dialog->filtered),
+		"Records the frame after the video filter and HUD/Lua overlays. "
+		"The output size follows the filter scale (for example 2x = 512x768).");
+	gtk_widget_set_tooltip_text(GTK_WIDGET(dialog->layout),
+		"How the two DS screens are arranged in the recorded video. "
+		"The window layout is not changed.");
+	gtk_widget_set_tooltip_text(GTK_WIDGET(dialog->swap),
+		"Exchanges the two screens in the vertical and horizontal layouts. "
+		"With a single screen, shows the touch screen instead of the main screen.");
+
+	struct
+	{
+		const char *label;
+		GtkWidget *widget;
+	} rows[] =
+	{
+		{ "Video encoder:", GTK_WIDGET(dialog->video) },
+		{ "Audio encoder:", GTK_WIDGET(dialog->audio) },
+		{ "Container:", container },
+		{ "Video bitrate (kbps):", GTK_WIDGET(dialog->video_bitrate) },
+		{ "Audio bitrate (kbps):", GTK_WIDGET(dialog->audio_bitrate) },
+		{ "Screen layout:", GTK_WIDGET(dialog->layout) },
+		{ NULL, GTK_WIDGET(dialog->swap) },
+		{ "Screen gap (px):", GTK_WIDGET(dialog->gap) },
+		{ "Rotation:", GTK_WIDGET(dialog->rotation) },
+	};
+	for (guint i = 0; i < G_N_ELEMENTS(rows); ++i)
+	{
+		if (rows[i].label != NULL)
+		{
+			GtkWidget *label = gtk_label_new(rows[i].label);
+			gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+			gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
+			gtk_grid_attach(GTK_GRID(grid), rows[i].widget, 1, row, 1, 1);
+		}
+		else
+		{
+			gtk_grid_attach(GTK_GRID(grid), rows[i].widget, 1, row, 1, 1);
+		}
+		++row;
+	}
+
+	gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(dialog->filtered), 0, row, 2, 1);
+	++row;
+	gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(dialog->size_label), 0, row, 2, 1);
+	++row;
+
+	GtkWidget *hint = gtk_label_new(
+		"Captures the shown frame at 59.83 fps.\n"
+		"Choose \"None (no video)\" for an audio-only file; at least one of video or audio is required.\n"
+		"Only encoders this FFmpeg build can use with the selected container are listed.\n"
+		"Hardware encoders may still fail if the driver or device is unavailable.");
+	gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+	gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+	gtk_widget_add_css_class(hint, "dim-label");
+	gtk_grid_attach(GTK_GRID(grid), hint, 0, row, 2, 1);
+
+	gtk_box_append(GTK_BOX(box), grid);
+
+	GtkWidget *start_button = gtk_button_new_with_label("Start");
+	gtk_widget_add_css_class(start_button, "suggested-action");
+	GtkWidget *cancel_button = gtk_button_new_with_label("Cancel");
+	GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+	gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+	gtk_box_append(GTK_BOX(buttons), cancel_button);
+	gtk_box_append(GTK_BOX(buttons), start_button);
+	gtk_box_append(GTK_BOX(box), buttons);
+	dialog->start_button = start_button;
+
+	gtk_window_set_child(GTK_WINDOW(window), box);
+
+	/* Populate the encoder lists only after the drop downs exist, so the
+	 * selection logic can set a row immediately. */
+	RecordFillEncoders(dialog,
+	                   (pConfig != NULL) ? pConfig->record_video_encoder.get().c_str() : NULL,
+	                   (pConfig != NULL) ? pConfig->record_audio_encoder.get().c_str() : NULL);
+
+	if ((dialog->video_count == 0) && (dialog->audio_count == 0))
+	{
+		const gboolean resume = dialog->resume;
+		ShowErrorAlert("This FFmpeg build provides no encoders usable with the selected container.");
+		/* Destroying the window frees `dialog` through its destroy notify. */
+		gtk_window_destroy(GTK_WINDOW(window));
+		if (resume)
+		{
+			desmume_emu_set_running(TRUE);
+			SetRunButton(TRUE);
+		}
+		return;
+	}
+
+	g_signal_connect(dialog->container, "notify::selected",
+	                 G_CALLBACK(RecordContainerChanged), dialog);
+	g_signal_connect(dialog->video, "notify::selected",
+	                 G_CALLBACK(RecordDialogSelectionChanged), dialog);
+	g_signal_connect(dialog->audio, "notify::selected",
+	                 G_CALLBACK(RecordDialogSelectionChanged), dialog);
+	g_signal_connect(dialog->layout, "notify::selected",
+	                 G_CALLBACK(RecordDialogSelectionChanged), dialog);
+	g_signal_connect(dialog->rotation, "notify::selected",
+	                 G_CALLBACK(RecordDialogSelectionChanged), dialog);
+	g_signal_connect(dialog->filtered, "toggled",
+	                 G_CALLBACK(RecordDialogChanged), dialog);
+	g_signal_connect(dialog->swap, "toggled",
+	                 G_CALLBACK(RecordDialogChanged), dialog);
+	g_signal_connect(dialog->gap, "value-changed",
+	                 G_CALLBACK(RecordDialogChanged), dialog);
+	g_signal_connect(dialog->video_bitrate, "value-changed",
+	                 G_CALLBACK(RecordDialogChanged), dialog);
+	g_signal_connect(start_button, "clicked",
+	                 G_CALLBACK(RecordDialogStartClicked), dialog);
+	g_signal_connect(cancel_button, "clicked",
+	                 G_CALLBACK(RecordDialogCancelClicked), dialog);
+
+	/* Closing the window (Escape / titlebar) is a cancel. */
+	g_signal_connect_swapped(window, "close-request",
+	                         G_CALLBACK(gtk_window_destroy), window);
+
+	RecordUpdateDialog(dialog);
+	gtk_window_present(GTK_WINDOW(window));
+}
+
+static void
+ActionRecordVideo(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+	(void)action;
+	(void)parameter;
+	(void)user_data;
+	ShowRecordDialog();
+}
+
+static void
+ActionRecordX264(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+	(void)action;
+	(void)parameter;
+	(void)user_data;
+
+	if (desmume_emu_record_active())
+	{
+		ShowErrorAlert("A recording is already in progress.\n"
+		               "Stop it before starting a new one.");
+		return;
+	}
+
+	RecordPending *pending = g_new0(RecordPending, 1);
+	pending->mode = RECORD_MODE_X264;
+	pending->resume = desmume_emu_get_running();
+	pending->extension = g_strdup(".mkv");
+	if (pending->resume)
+	{
+		desmume_emu_set_running(FALSE);
+		SetRunButton(FALSE);
+	}
+
+	RecordChooseFile(pending, "Save video…", "Matroska / MP4 video");
+}
+
+static void
+ActionRecordFlac(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+	(void)action;
+	(void)parameter;
+	(void)user_data;
+
+	if (desmume_emu_record_active())
+	{
+		ShowErrorAlert("A recording is already in progress.\n"
+		               "Stop it before starting a new one.");
+		return;
+	}
+
+	RecordPending *pending = g_new0(RecordPending, 1);
+	pending->mode = RECORD_MODE_FLAC;
+	pending->resume = desmume_emu_get_running();
+	pending->extension = g_strdup(".flac");
+	if (pending->resume)
+	{
+		desmume_emu_set_running(FALSE);
+		SetRunButton(FALSE);
+	}
+
+	RecordChooseFile(pending, "Save audio…", "FLAC audio (*.flac)");
+}
+
+static void
+ActionRecordStop(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+	(void)action;
+	(void)parameter;
+	(void)user_data;
+
+	if (!desmume_emu_record_active())
+	{
+		return;
+	}
+
+	char *error = NULL;
+	desmume_emu_record_stop(&error);
+
+	if (error != NULL)
+	{
+		char *message = g_strdup_printf(
+			"The recording could not be finalized:\n%s\n\n"
+			"The file may be incomplete or unplayable.", error);
+		ShowErrorAlert(message);
+		g_free(message);
+		SetStatus("Recording failed");
+	}
+	else
+	{
+		SetStatus("Recording stopped");
+	}
+
+	g_free(error);
+	RecordUpdateActions();
+}
+
+/* A recorder can fail while recording (device lost, disk full) without anyone
+ * calling an action, so poll for it.  The same tick puts the menu back into its
+ * idle state after a stop or a failed start. */
+static gboolean
+OnRecordWatchdog(gpointer user_data)
+{
+	(void)user_data;
+
+	if (pWindow == NULL)
+	{
+		return G_SOURCE_REMOVE;
+	}
+
+	char *error = NULL;
+	if (desmume_emu_record_take_failure(&error))
+	{
+		char *message = g_strdup_printf(
+			"Recording failed:\n%s\n\n"
+			"The file may be incomplete or unplayable.",
+			(error != NULL) ? error : "unknown error");
+		ShowErrorAlert(message);
+		g_free(message);
+		SetStatus("Recording failed");
+		g_free(error);
+		RecordUpdateActions();
+	}
+	else
+	{
+		RecordUpdateActions();
+	}
+
+	return G_SOURCE_CONTINUE;
 }
 
 /* ------------------------------------------------- ROM info / save files */
@@ -2412,7 +3397,11 @@ static const GActionEntry app_entries[] =
 	{ "cheatsdisable",  NULL,             NULL, "false", CheatsDisableChanged },
 	{ "playmovie",      ActionPlayMovie,  NULL, NULL,   NULL },
 	{ "recordmovie",    ActionRecordMovie, NULL, NULL,  NULL },
-	{ "stopmovie",      ActionStopMovie,  NULL, NULL,   NULL }
+	{ "stopmovie",      ActionStopMovie,  NULL, NULL,   NULL },
+	{ "record-video",   ActionRecordVideo, NULL, NULL,  NULL },
+	{ "record-x264",    ActionRecordX264, NULL, NULL,   NULL },
+	{ "record-flac",    ActionRecordFlac, NULL, NULL,   NULL },
+	{ "record-stop",    ActionRecordStop, NULL, NULL,   NULL }
 #if defined(HAVE_LUA)
 	, { "luaconsole",   ActionLuaConsole, NULL, NULL,   NULL }
 	, { "closeluascripts", ActionCloseLuaScripts, NULL, NULL, NULL }
@@ -2730,6 +3719,11 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 	desmume_emu_set_frame_sink(PushFrameToDisplay, &pDisplayArea);
 	desmume_emu_set_screen_size_func(DisplayScreenSize, &pDisplayArea);
 	sFrameTickSource = g_timeout_add(1000 / 60, OnFrameTick, NULL);
+
+	/* Recorder failures happen on the encoder thread and are only visible by
+	 * polling; the same tick keeps the Record menu in sync with reality. */
+	g_timeout_add(500, OnRecordWatchdog, NULL);
+	RecordUpdateActions();
 
 	if (sInitialRom != NULL)
 	{
