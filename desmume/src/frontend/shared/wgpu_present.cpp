@@ -521,7 +521,17 @@ struct WGPUPresent::Impl
 
 	void Destroy();
 	bool CreateDevice(uint32_t instanceBackends);
+	// Wraps the host window in a WGPUSurface. Kept separate from the
+	// capability query because the surface has to exist before the adapter is
+	// requested: wgpu only hands back an adapter that can present to the
+	// surface when it is passed as compatibleSurface (see CreateDevice()).
 	bool CreateSurface();
+	// Asks wgpu what this surface accepts from the current adapter and picks
+	// the format / present mode. Returns false for a surface the adapter
+	// cannot present to. Callers must treat that as "no presentation here"
+	// and fall back: wgpuSurfaceConfigure() on such a pair panics inside
+	// wgpu-native, which no C caller can recover from.
+	bool QuerySurfaceCapabilities();
 	// P7a: (re)allocate the off-screen texture and staging buffer for the given
 	// physical pixel size. Row bytes are rounded up to wgpu's 256-byte copy
 	// alignment; the caller's tighter rows are copied out of the padded result.
@@ -580,8 +590,19 @@ bool WGPUPresent::Impl::CreateDevice(uint32_t instanceBackends)
 		return false;
 	}
 
+	// Create the surface before the adapter so the adapter request can be
+	// constrained to one that can present to it. Asking for any adapter and
+	// only discovering at wgpuSurfaceConfigure() that it cannot present ends
+	// in a wgpu-native validation panic (an abort, not a false return), which
+	// is exactly the case the frontends' fallback path is supposed to catch.
+	if ( (this->window != NULL) && !this->CreateSurface() )
+	{
+		return false;
+	}
+
 	WGPURequestAdapterOptions adapterOptions = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
 	adapterOptions.powerPreference = WGPUPowerPreference_HighPerformance;
+	adapterOptions.compatibleSurface = this->surface;
 
 	AdapterResult adapterResult;
 	adapterResult.adapter = NULL;
@@ -644,7 +665,7 @@ bool WGPUPresent::Impl::CreateSurface()
 		return true;
 	}
 
-	if (this->window == NULL)
+	if ( (this->window == NULL) || (this->instance == NULL) )
 	{
 		return false;
 	}
@@ -660,35 +681,61 @@ bool WGPUPresent::Impl::CreateSurface()
 		return false;
 	}
 
-	WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+	return true;
+}
 
-	if (wgpuSurfaceGetCapabilities(this->surface, this->adapter, &caps) == WGPUStatus_Success)
+bool WGPUPresent::Impl::QuerySurfaceCapabilities()
+{
+	if ( (this->surface == NULL) || (this->adapter == NULL) )
 	{
-		this->format = (caps.formatCount > 0) ? caps.formats[0] : WGPUTextureFormat_BGRA8Unorm;
-
-		for (size_t i = 0; i < caps.formatCount; i++)
-		{
-			if (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm)
-			{
-				this->format = WGPUTextureFormat_BGRA8Unorm;
-				break;
-			}
-		}
-
-		for (size_t i = 0; i < caps.presentModeCount; i++)
-		{
-			if (caps.presentModes[i] == WGPUPresentMode_Immediate)
-			{
-				this->supportsImmediate = true;
-				break;
-			}
-		}
-
-		// WGPUCompositeAlphaMode_Auto is always valid and resolves to whatever
-		// the surface prefers, so there is nothing to pick here.
-
-		wgpuSurfaceCapabilitiesFreeMembers(caps);
+		return false;
 	}
+
+	WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+	const WGPUStatus status = wgpuSurfaceGetCapabilities(this->surface, this->adapter, &caps);
+
+	// A failure here, or an empty capability set, means this adapter cannot
+	// present to this surface (a GL adapter on a Wayland surface, a software
+	// rasteriser, a stale child window, ...). Say so and let the frontend use
+	// its own presentation path instead of configuring a swap chain that
+	// wgpu-native will panic on.
+	if ( (status != WGPUStatus_Success) ||
+		 (caps.formatCount == 0) || (caps.presentModeCount == 0) )
+	{
+		if (status == WGPUStatus_Success)
+		{
+			wgpuSurfaceCapabilitiesFreeMembers(caps);
+		}
+
+		printf("WGPU present: adapter cannot present to this surface\n");
+		return false;
+	}
+
+	this->format = caps.formats[0];
+
+	for (size_t i = 0; i < caps.formatCount; i++)
+	{
+		if (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm)
+		{
+			this->format = WGPUTextureFormat_BGRA8Unorm;
+			break;
+		}
+	}
+
+	this->supportsImmediate = false;
+	for (size_t i = 0; i < caps.presentModeCount; i++)
+	{
+		if (caps.presentModes[i] == WGPUPresentMode_Immediate)
+		{
+			this->supportsImmediate = true;
+			break;
+		}
+	}
+
+	// WGPUCompositeAlphaMode_Auto is always valid and resolves to whatever
+	// the surface prefers, so there is nothing to pick here.
+
+	wgpuSurfaceCapabilitiesFreeMembers(caps);
 
 	this->presentMode = this->vsync
 		? WGPUPresentMode_Fifo
@@ -1902,13 +1949,17 @@ bool WGPUPresent::begin(WGPUPresentWindow *window, uint32_t instanceBackends)
 	}
 
 	// Start from a clean slate so a partially initialized attempt cannot leak or
-	// keep a surface bound to a stale window.
+	// keep a surface bound to a stale window. This also covers switching from
+	// off-screen to a window, where the old adapter was picked without a
+	// compatible surface.
 	_impl->failed = false;
 	_impl->Destroy();
 
 	_impl->window = window;
 
-	// CreateDevice() takes the backend mask and records it on the way in.
+	// CreateDevice() takes the backend mask and records it on the way in. It
+	// also creates the surface first, so the adapter it asks for is one that
+	// can present to this window.
 	if (!_impl->CreateDevice(instanceBackends))
 	{
 		return false;
@@ -1916,6 +1967,14 @@ bool WGPUPresent::begin(WGPUPresentWindow *window, uint32_t instanceBackends)
 
 	if (!_impl->CreateSurface())
 	{
+		return false;
+	}
+
+	// Refuse a surface the adapter cannot present to; wgpu-native would panic
+	// in wgpuSurfaceConfigure() instead of returning an error.
+	if (!_impl->QuerySurfaceCapabilities())
+	{
+		_impl->failed = true;
 		return false;
 	}
 

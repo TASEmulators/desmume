@@ -63,6 +63,8 @@ bool WGPULinuxDisplay::beginX11(void *display, unsigned long window, uint32_t in
 
 	if (!this->_present.begin(this->_window, instanceBackends))
 	{
+		// Release whatever begin() created before it gave up (see beginX11Child).
+		this->_present.kill();
 		delete this->_window;
 		this->_window = NULL;
 		this->active = false;
@@ -117,6 +119,10 @@ bool WGPULinuxDisplay::beginX11Child(void *display, unsigned long parent,
 
 	if (!this->_present.begin(window, instanceBackends))
 	{
+		// begin() may have created an instance/device before it discovered that
+		// the adapter cannot present to this window; release them so a retry
+		// (another backend, another surface) starts from a clean slate.
+		this->_present.kill();
 		delete this->_window;
 		this->_window = NULL;
 		this->active = false;
@@ -155,6 +161,10 @@ bool WGPULinuxDisplay::beginWayland(void *display, void *surface, int x, int y, 
 
 	if (!this->_present.begin(window, instanceBackends))
 	{
+		// begin() may have created an instance/device before it discovered that
+		// the adapter cannot present to this window; release them so a retry
+		// (another backend, another surface) starts from a clean slate.
+		this->_present.kill();
 		delete this->_window;
 		this->_window = NULL;
 		this->active = false;
