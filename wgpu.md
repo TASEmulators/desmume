@@ -173,9 +173,11 @@ GTK4 的 `display.cpp` 已经有 `compute_geometry()`，GTK3 有自己的一套�
 ### 4.3 生命周期与回退
 
 - `begin`/`kill` 由前端在 map/unmap、realize/unrealize、surface 重建时驱动；
-- 任一条件不满足（无 `wl_subcompositor`、子窗口创建失败、后端为软件实现、分数缩放未处理）
-  一律回退到现有 offscreen 路径，**行为与今天完全一致**；
-- 配置项 `presentationWGPU = overlay | offscreen` 用于 A/B 与故障排查。
+- 任一条件不满足（无 `wl_subcompositor`、子窗口创建失败、后端为软件实现）一律回退到现有
+  offscreen 路径，**行为与今天完全一致**；分数缩放不再触发回退，改走向上取整超采样（§6.6）；
+- 开关分两层：设置里的 “Screen presentation = Software” 会真正停用 overlay（不再创建
+  wgpu surface）；`DESMUME_GTK4_PRESENTATION=offscreen` 用于 A/B 与故障排查，强制走回退
+  路径。没有独立的 overlay/offscreen 配置枚举。
 
 ---
 
@@ -251,9 +253,15 @@ GTK4 目前**没有 HUD 实现**（`gtk4/` 下除注释外无 OSD 代码），�
 ### 6.6 分数缩放
 
 - 整数 scale：直接支持（`gdk_surface_get_scale_factor()` + `wl_surface_set_buffer_scale`）。
-- 分数 scale：需要 `wp_viewporter` 给子 surface 设 destination。系统里
+- 分数 scale：协议上 `wl_surface.set_buffer_scale()` 只收整数，但可以走**向上取整超采样**：
+  buffer 按 `ceil(scale)` 分配（1.5 → 2），surface 尺寸仍等于控件逻辑尺寸，合成器把 2x 内容降到
+  1.5x 设备像素。几何与触控不受影响，代价是合成器多一次降采样；换来的是 overlay 不再因分数缩放
+  关闭，滤镜链也能在更高的源分辨率上工作。`gdk_surface_get_scale()`（GTK ≥ 4.12）提供真实分数，
+  `display_scale_factor()` 统一取 ceil。上传/链的像素数按 `(ceil/scale)^2` 增加（1.5x 约 1.78 倍），
+  比回读 + GSK 重采样便宜，但仍应在 1.25/1.5 的真机上核对 `gpu` 段耗时。
+- 真正的 1:1 仍要靠 `wp_viewporter`（buffer 按分数尺寸分配、destination 设成逻辑尺寸）；
   `wayland-protocols/stable/viewporter` 与 `wayland-scanner` 都在，可在 meson 里生成头文件。
-- 第一版可以**先退化为回退路径**，把分数缩放作为独立小项（配置少、验证成本高）。
+  这是后续优化项，不再是启用 overlay 的前提。
 
 ### 6.7 与已提交改动的关系
 
@@ -331,8 +339,8 @@ P5 的前提是把 HUD 全部搬到 overlay（否则 CPU 侧仍要合成）。�
 - Wayland 直接路径仅在 GTK4 Wayland + WebGPU 构建中启用；其他后端、无可用 surface、
   初始化失败或呈现失败时回到既有 GSK 路径。呈现失败会销毁 overlay 并恢复 offscreen GPU filter。
 - 可用 `DESMUME_GTK4_PRESENTATION=offscreen` 强制走回退路径做 A/B；overlay 是默认
-  Wayland 路径。菜单层级、触控、不同缩放屏幕和窗口拖动仍需按第 9 节在真实 compositor
-  上验收；GTK4/X11 行为见 P3 记录。
+  Wayland 路径，但设置里的 “Screen presentation = Software” 会关闭它（见 §8.6）。菜单层级、
+  触控、不同缩放屏幕和窗口拖动仍需按第 9 节在真实 compositor 上验收；GTK4/X11 行为见 P3 记录。
 - 本地 GTK4/Wayland + WebGPU 构建通过。当前验证尚不包含实际 Wayland compositor 的
   运行回归，因此 P2 仍标为待验收。
 
@@ -368,6 +376,33 @@ P5 的前提是把 HUD 全部搬到 overlay（否则 CPU 侧仍要合成）。�
 - 同一帧从 32bpp BGRA 改为 16bpp BGR555，上传字节数理论上是减半而非降至四分之一；以标准
   256×384 帧为例，约从 0.375 MiB 降至 0.188 MiB。若将来实现，仍需逐像素验证 GPU 解包结果。
 
+### 8.6 呈现层修复（2026-11-29）
+
+首版实现暴露了一个**不可回退**的失败模式：`WGPUPresent` 请求 adapter 时没有绑定 surface，且在
+`wgpuSurfaceGetCapabilities()` 失败后仍继续配置 swap chain。wgpu-native 对
+`wgpuSurfaceConfigure()` 的校验错误直接 `panic!`，C 调用方无法捕获，“失败就回退 GSK”因此失效。
+在 WSLg（Mesa EGL 拿不到 `/dev/dri`，同进程的 3D 渲染器在 mask 0 下落到 OpenGL adapter）上实测：
+Wayland 与 XWayland 都在首帧 abort，报 `Surface does not support the adapter's queue family`。
+
+修复内容：
+
+- `shared/wgpu_present.cpp`：surface 在请求 adapter 之前创建，并让
+  `WGPURequestAdapterOptions.compatibleSurface` 指向它；新增 `QuerySurfaceCapabilities()`，
+  caps 查询失败或 `formatCount` / `presentModeCount` 为 0 时返回 false，由前端走自己的呈现路径。
+- `gtk4/emulation.*`：新增 `desmume_emu_presentation_enabled()`；设置里的软件行不再启动 overlay。
+  `main.cpp` 把保存的 mask 0 解析为第一个可用 WebGPU 后端，避免把 “auto” 交给 wgpu 选到不能
+  呈现的 adapter；“软件”由独立标志表达，不再和 API 的 0 混淆。
+- `gtk4/display.cpp`：分数缩放改为向上取整超采样（`display_scale_factor()`，GTK ≥ 4.12 用
+  `gdk_surface_get_scale()` 取真实分数），overlay 不再因分数缩放关闭；GTK 4.18 的 X11 访问器
+  弃用告警用 `G_GNUC_BEGIN_IGNORE_DEPRECATIONS` 包住。
+- `shared/wgpu_display_linux.cpp`：`begin()` 失败时调用 `_present.kill()`，释放半初始化的
+  device/surface，重试不再带着旧实例。
+
+验证：Arch WSL 构建通过（零新增告警）；WSLg 下把后端强制为 GL 时，Wayland 与 XWayland 都输出
+`GTK4: native WebGPU overlay unavailable; using GSK presentation` 并继续运行，不再 abort；默认
+（软件呈现）配置不再创建 surface。**真实 compositor 上的 native 呈现尚未复测**：本机没有可呈现的
+Vulkan adapter，P2/P3 的验收状态不变。
+
 ---
 
 ## 9. 验收指标
@@ -392,7 +427,8 @@ P5 的前提是把 HUD 全部搬到 overlay（否则 CPU 侧仍要合成）。�
 | 风险 | 影响 | 缓解 |
 |---|---|---|
 | X11 子窗口在个别合成 WM 下出现一帧错位 | 视觉抖动 | 只把 X11 作为 overlay 的第二档；保留 offscreen 回退；错误时自动降级 |
-| Wayland 分数缩放未处理 | 画面模糊/错位 | 第一版该配置直接回退；后续接 `wp_viewporter` |
+| Wayland 分数缩放 | 合成器多一次降采样，边缘略软 | 向上取整超采样（1.5 → 2x buffer），overlay 保持开启；真正 1:1 待 `wp_viewporter` |
+| adapter 无法呈现到 surface（GL/软件/远程会话） | 进程 abort，回退失效 | 已修：请求 adapter 时绑定 `compatibleSurface`，caps 失败即返回 false（§8.6） |
 | popup 与 overlay 的层级 | 菜单被盖住 | X11 用 `setVisible(false)`；Wayland 实测并记录 |
 | HUD 将来若走 CPU 合成 | 被 overlay 盖掉 | 在 `gtk4/` 里写明约束（第 6.5 节） |
 | P1 抽象抽错导致 P2/P3 返工 | 工期 | P1 必须把 Windows 也接进来（它最简单），用它验证抽象是否够用 |
