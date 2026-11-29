@@ -730,6 +730,19 @@ update_native_overlay(DesmumeDisplay *self, int width, int height,
 		return FALSE;
 	}
 
+	// The user's "Screen presentation" choice: the software row means GSK
+	// draws the frames. Stop an overlay that a previous setting started, but
+	// do not make it sticky, so switching back to a WebGPU backend restores
+	// the native path on the next frame.
+	if (!desmume_emu_presentation_enabled())
+	{
+		if (self->wgpu_overlay)
+		{
+			end_native_overlay(self, FALSE, TRUE);
+		}
+		return FALSE;
+	}
+
 	if (self->wgpu_overlay_failed)
 	{
 		return FALSE;

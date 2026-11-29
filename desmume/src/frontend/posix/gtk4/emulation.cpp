@@ -337,6 +337,13 @@ static gboolean sGpuFilterWanted = FALSE;
 static gboolean sGpuFilterReady = FALSE;
 static gboolean sNativeGpuFilterPresenter = FALSE;
 
+/* Whether WebGPU may be used to put the frame on screen at all.  This is the
+ * "Screen presentation" setting: false means the user asked for the software
+ * (GSK) path, so the native overlay must not start even though the build has
+ * WebGPU.  Kept separate from sGpuFilterBackend because the stored mask 0
+ * means "software" in the settings file but "let wgpu pick" to the API. */
+static gboolean sPresentationEnabled = TRUE;
+
 /* P7a: tear down the off-screen WebGPU filter pipeline.  Called on setting
  * changes, ROM unload and shutdown; safe to call repeatedly. */
 static void
@@ -861,6 +868,18 @@ guint32
 desmume_emu_get_presentation_backend(void)
 {
 	return sGpuFilterBackend;
+}
+
+void
+desmume_emu_set_presentation_enabled(gboolean enabled)
+{
+	sPresentationEnabled = (enabled != FALSE);
+}
+
+gboolean
+desmume_emu_presentation_enabled(void)
+{
+	return sPresentationEnabled;
 }
 
 /* --------------------------------------------------------- movie (P4b) */

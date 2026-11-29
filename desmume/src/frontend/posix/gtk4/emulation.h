@@ -223,6 +223,14 @@ guint32 desmume_emu_presentation_backend_mask(int index);
 void desmume_emu_set_presentation_backend(guint32 backend_mask);
 guint32 desmume_emu_get_presentation_backend(void);
 
+/* Whether WebGPU may present frames at all, i.e. the "Screen presentation"
+ * combo is not on its software row.  The display widget consults this before
+ * starting (or keeping) a native surface; false means GSK draws the frames.
+ * Independent of the backend mask, whose stored value 0 is ambiguous: it is
+ * both "software" in the config and "let wgpu-native choose" in the API. */
+void desmume_emu_set_presentation_enabled(gboolean enabled);
+gboolean desmume_emu_presentation_enabled(void);
+
 /* ---- CPU video filters (GTK3's View > Video filter) ------------------ */
 
 /* The CPU filters are the 32-bit software scalers in filter/.  They run

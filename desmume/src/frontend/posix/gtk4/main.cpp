@@ -2633,11 +2633,32 @@ static void OnActivate(GtkApplication *app, gpointer user_data)
 		const gboolean wgpu_on = pConfig->presentationWGPU.get() ? TRUE : FALSE;
 		const int filter = wgpu_on ? pConfig->gpuFilter.get() : 0;
 		const float scale = pConfig->gpuScaleFactor.get();
-		/* Pin the off-screen filter device to the backend saved by the
-		 * Screen presentation combo (0 = let wgpu-native choose). Must be
-		 * set before the filter creates its device below. */
-		desmume_emu_set_presentation_backend(
-			(guint32)pConfig->presentationWGPUBackend.get());
+
+		/* Screen presentation.  A stored mask of 0 is ambiguous: the combo's
+		 * software row stores it, but it is also what older settings files have
+		 * and what the API reads as "let wgpu-native choose" -- a choice that
+		 * can land on an adapter unable to present to the window.  Resolve the
+		 * auto case to the first WebGPU backend the build offers, and keep
+		 * "software" as a separate flag the display consults before it opens a
+		 * native surface.  Must be set before the filter creates its device. */
+		guint32 backendMask = (guint32)pConfig->presentationWGPUBackend.get();
+		gboolean presentationEnabled = wgpu_on || (backendMask != 0);
+
+		if (presentationEnabled && (backendMask == 0))
+		{
+			if (desmume_emu_presentation_backend_count() > 0)
+			{
+				backendMask = desmume_emu_presentation_backend_mask(0);
+			}
+			else
+			{
+				/* Nothing to present with: keep the software path. */
+				presentationEnabled = FALSE;
+			}
+		}
+
+		desmume_emu_set_presentation_backend(backendMask);
+		desmume_emu_set_presentation_enabled(presentationEnabled);
 		desmume_emu_set_gpu_filter(filter, scale);
 		char filter_state[16];
 		g_snprintf(filter_state, sizeof(filter_state), "%d", filter);

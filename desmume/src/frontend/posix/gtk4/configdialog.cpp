@@ -2735,6 +2735,11 @@ OnApplyClicked(GtkButton *button, gpointer user_data)
 		const gboolean presentationWGPU = (backendMask != PRESENTATION_SOFTWARE);
 
 		desmume_emu_set_presentation_backend(backendMask);
+		/* The software row means GSK draws the frames: tell the display before
+		 * it tries to keep a native surface alive.  A stored mask of 0 cannot
+		 * distinguish "software" from "let wgpu pick", which is why the flag
+		 * exists alongside the mask. */
+		desmume_emu_set_presentation_enabled(backendMask != PRESENTATION_SOFTWARE);
 
 		int filter = presentationWGPU ? SelectedFilter(d) : WGPUPresentUpscaler_Off;
 		if ((filter != WGPUPresentUpscaler_Off) &&
@@ -2977,9 +2982,13 @@ Populate(ConfigDialog *d)
 
 	/* Screen presentation: restore the saved backend, falling back to the
 	 * first WebGPU row when the configured backend disappeared (a different
-	 * machine or driver) and to Software when WGPU presentation was off. */
+	 * machine or driver) and to Software when no WebGPU backend was chosen.
+	 * The backend, not presentationWGPU, says which row was picked: that flag
+	 * also tracks whether a GPU filter is selected, and a WebGPU row with the
+	 * filter Off is still a WebGPU presentation choice. */
 	guint presentationRow = (guint)(d->presentationCount - 1); /* Software */
-	if (config->presentationWGPU.get())
+	if (config->presentationWGPU.get() ||
+	    (config->presentationWGPUBackend.get() != 0))
 	{
 		const guint32 savedMask = (guint32)config->presentationWGPUBackend.get();
 		for (int i = 0; i < d->presentationCount - 1; ++i)
@@ -3006,7 +3015,9 @@ Populate(ConfigDialog *d)
 	}
 
 	{
-		const int filter = config->presentationWGPU.get() ? config->gpuFilter.get() : 0;
+		const int filter = (config->presentationWGPU.get() ||
+		                    (config->presentationWGPUBackend.get() != 0))
+		                 ? config->gpuFilter.get() : 0;
 		SetDropDown(d->filterDrop, (guint)FilterIndexForValue(d, filter));
 	}
 
