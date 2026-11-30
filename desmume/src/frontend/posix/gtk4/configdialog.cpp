@@ -334,10 +334,14 @@ WrapPage(GtkWidget *page)
 	return scroller;
 }
 
+template <size_t N>
 GtkWidget *
-NewDropDown(const char *const *items)
+NewDropDown(const char *const (&items)[N])
 {
-	GtkWidget *drop = gtk_drop_down_new_from_strings(items);
+	GtkStringList *strings = gtk_string_list_new(NULL);
+	for (size_t i = 0; i < N; ++i)
+		gtk_string_list_append(strings, items[i]);
+	GtkWidget *drop = gtk_drop_down_new(G_LIST_MODEL(strings), NULL);
 	gtk_widget_set_hexpand(drop, TRUE);
 	return drop;
 }
@@ -1500,7 +1504,7 @@ BuildGraphicTab(ConfigDialog *d)
 	gtk_box_append(GTK_BOX(box), section);
 
 	GridLabel(GTK_GRID(grid), "Texture scaling:", 0);
-	static const char *const textureScales[] = { "×1", "×2", "×4", NULL };
+	static const char *const textureScales[] = { "×1", "×2", "×4" };
 	d->textureScaleDrop = NewDropDown(textureScales);
 	gtk_grid_attach(GTK_GRID(grid), d->textureScaleDrop, 1, 0, 1, 1);
 
@@ -1716,7 +1720,7 @@ BuildSoundTab(ConfigDialog *d)
 
 	GridLabel(GTK_GRID(grid), "Interpolation:", 0);
 	static const char *const interpolations[] =
-		{ "None", "Linear", "Cosine", NULL };
+		{ "None", "Linear", "Cosine" };
 	d->interpolationDrop = NewDropDown(interpolations);
 	gtk_grid_attach(GTK_GRID(grid), d->interpolationDrop, 1, 0, 1, 1);
 
