@@ -2570,6 +2570,23 @@ desmume_emu_load_state(int slot)
 	return TRUE;
 }
 
+/* The core postprocesses 18-bit frames to 8888 before resolving them into
+ * the custom buffer, so both 18-bit and 24-bit output use the 888x path. */
+static void
+convert_frame_to_bgra(const NDSDisplayInfo &info, u32 *dst, size_t pixel_count)
+{
+	if (info.colorFormat == NDSColorFormat_BGR555_Rev)
+	{
+		ColorspaceConvertBuffer555xTo8888Opaque<true, false, BESwapNone>(
+			(const u16 *)info.masterCustomBuffer, dst, pixel_count);
+	}
+	else
+	{
+		ColorspaceConvertBuffer888xTo8888Opaque<true, false>(
+			(const u32 *)info.masterCustomBuffer, dst, pixel_count);
+	}
+}
+
 gboolean
 desmume_emu_screenshot(const char *path, char **error_message)
 {
@@ -2599,21 +2616,7 @@ desmume_emu_screenshot(const char *path, char **error_message)
 	const gsize stride = width * 4;
 
 	guchar *bgra = (guchar *)g_malloc(stride * height);
-	if (info.colorFormat == NDSColorFormat_BGR555_Rev)
-	{
-		ColorspaceConvertBuffer555xTo8888Opaque<true, false, BESwapNone>(
-			(const u16 *)info.masterCustomBuffer, (u32 *)bgra, pixel_count);
-	}
-	else if (info.colorFormat == NDSColorFormat_BGR666_Rev)
-	{
-		ColorspaceConvertBuffer6665To8888<true, false>(
-			(const u32 *)info.masterCustomBuffer, (u32 *)bgra, pixel_count);
-	}
-	else
-	{
-		ColorspaceConvertBuffer888xTo8888Opaque<true, false>(
-			(const u32 *)info.masterCustomBuffer, (u32 *)bgra, pixel_count);
-	}
+	convert_frame_to_bgra(info, (u32 *)bgra, pixel_count);
 
 	GBytes *bytes = g_bytes_new_take(bgra, stride * height);
 	GdkTexture *texture = gdk_memory_texture_new((int)width, (int)height,
@@ -2722,30 +2725,6 @@ run_core_frame(gboolean skip)
 
 	NDS_exec<false>();
 	SPU_Emulate_user();
-}
-
-/* Colour-convert the core's composite buffer into `dst` as BGRA8888 with an
- * opaque alpha, `pixel_count` pixels wide (both screens stacked). */
-static void
-convert_frame_to_bgra(const NDSDisplayInfo &info, u32 *dst, size_t pixel_count)
-{
-	if (info.colorFormat == NDSColorFormat_BGR555_Rev)
-	{
-		ColorspaceConvertBuffer555xTo8888Opaque<true, false, BESwapNone>(
-			(const u16 *)info.masterCustomBuffer, dst, pixel_count);
-	}
-	else if (info.colorFormat == NDSColorFormat_BGR666_Rev)
-	{
-		/* 18-bit output: 6 bits per channel plus a 5-bit alpha.  The frame is
-		 * opaque, so the non-Opaque converter still leaves alpha at 255. */
-		ColorspaceConvertBuffer6665To8888<true, false>(
-			(const u32 *)info.masterCustomBuffer, dst, pixel_count);
-	}
-	else
-	{
-		ColorspaceConvertBuffer888xTo8888Opaque<true, false>(
-			(const u32 *)info.masterCustomBuffer, dst, pixel_count);
-	}
 }
 
 /* Run the selected CPU video filter over the current core frame and return its
