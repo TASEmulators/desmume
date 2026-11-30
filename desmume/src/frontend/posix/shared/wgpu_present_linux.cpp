@@ -409,8 +409,8 @@ void LinuxWaylandPresentWindow::setClientPosition(int x, int y)
 
 	if (this->_subsurface != NULL)
 	{
-		// wgpu's next present commits the new position together with its
-		// buffer, so there is no need to commit from the GTK thread.
+		// The position is applied on the parent surface's next commit, not
+		// on the child surface commit performed by wgpu's next present.
 		wl_subsurface_set_position(static_cast<struct wl_subsurface *>(this->_subsurface), this->_x, this->_y);
 	}
 }

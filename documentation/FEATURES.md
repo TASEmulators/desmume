@@ -415,6 +415,8 @@ feature. Each entry says what you can do with it — not how it is built.
 - **GPU presentation where available** — WGPU and OpenGL 3D backends, a Screen
   presentation selector (WebGPU backends or software/Cairo), and the shared
   GPU filter chains through an offscreen WebGPU path with a plain-blit fallback.
+  Native Wayland presentation requires GTK 4.18 or newer; older GTK4 versions
+  use the GSK/offscreen path to keep the video aligned with the window.
 - **A lean frame path** — pooled frames reach the display without a full-frame
   copy; hidden windows stop presenting and inactive ones throttle to about
   10 fps while emulation and audio continue. `DESMUME_GTK4_TIMING=1` reports

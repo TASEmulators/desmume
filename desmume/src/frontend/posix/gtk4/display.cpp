@@ -184,10 +184,15 @@ struct _DesmumeDisplay
 	gboolean wgpu_overlay;
 	gboolean wgpu_overlay_x11;
 	gboolean wgpu_overlay_failed;
+	gboolean wgpu_overlay_ready;
+	GdkFrameClock *wgpu_wait_clock;
+	gulong wgpu_wait_handler;
 	guint32 wgpu_backend;
 	void *wgpu_native_display;
 	void *wgpu_parent_surface;
 	unsigned long wgpu_parent_window;
+	int wgpu_overlay_x;
+	int wgpu_overlay_y;
 
 #if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
 	guint mapped_popovers;
@@ -417,7 +422,7 @@ static void
 desmume_display_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 {
 	DesmumeDisplay *self = DESMUME_DISPLAY(widget);
-	if (self->wgpu_overlay)
+	if (self->wgpu_overlay && self->wgpu_overlay_ready)
 	{
 		return;
 	}
@@ -638,9 +643,28 @@ get_overlay_position(DesmumeDisplay *self, int *x, int *y)
 }
 
 #if defined(HAVE_GTK4_WAYLAND)
+#if GTK_CHECK_VERSION(4, 18, 0)
+static void
+on_overlay_parent_painted(GdkFrameClock *clock, gpointer user_data)
+{
+	DesmumeDisplay *self = DESMUME_DISPLAY(user_data);
+	g_signal_handler_disconnect(clock, self->wgpu_wait_handler);
+	self->wgpu_wait_handler = 0;
+	g_clear_object(&self->wgpu_wait_clock);
+	self->wgpu_overlay_ready = TRUE;
+	desmume_emu_set_native_gpu_filter_presenter(TRUE);
+	gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+#endif
+
 static gboolean
 begin_wayland_overlay(DesmumeDisplay *self)
 {
+#if !GTK_CHECK_VERSION(4, 18, 0)
+	(void)self;
+	g_printerr("GTK4: native Wayland presentation requires GTK 4.18; using GSK presentation\n");
+	return FALSE;
+#else
 	GtkWidget *widget = GTK_WIDGET(self);
 	GdkDisplay *display = gtk_widget_get_display(widget);
 	GtkRoot *root = gtk_widget_get_root(widget);
@@ -675,8 +699,19 @@ begin_wayland_overlay(DesmumeDisplay *self)
 	self->wgpu_overlay = TRUE;
 	self->wgpu_overlay_x11 = FALSE;
 	self->wgpu_overlay_failed = FALSE;
-	desmume_emu_set_native_gpu_filter_presenter(TRUE);
+	self->wgpu_overlay_ready = FALSE;
+	self->wgpu_overlay_x = x;
+	self->wgpu_overlay_y = y;
+	/* Wait for the parent commit before presenting a buffer, otherwise the
+	 * child appears at (0, 0) until its position takes effect. */
+	self->wgpu_wait_clock = GDK_FRAME_CLOCK(g_object_ref(gdk_surface_get_frame_clock(surface)));
+	self->wgpu_wait_handler = g_signal_connect(self->wgpu_wait_clock, "after-paint",
+	                                           G_CALLBACK(on_overlay_parent_painted), self);
+	gdk_wayland_surface_force_next_commit(surface);
+	gtk_widget_queue_draw(widget);
+	gdk_surface_queue_render(surface);
 	return TRUE;
+#endif
 }
 #endif
 
@@ -727,6 +762,7 @@ begin_x11_overlay(DesmumeDisplay *self)
 	self->wgpu_overlay = TRUE;
 	self->wgpu_overlay_x11 = TRUE;
 	self->wgpu_overlay_failed = FALSE;
+	self->wgpu_overlay_ready = TRUE;
 	self->wgpu_display->setVisible(self->mapped_popovers == 0);
 	desmume_emu_set_native_gpu_filter_presenter(TRUE);
 	return TRUE;
@@ -737,6 +773,12 @@ static void
 end_native_overlay(DesmumeDisplay *self, gboolean disable_for_map,
                   gboolean restore_filter)
 {
+	if (self->wgpu_wait_clock != NULL)
+	{
+		g_signal_handler_disconnect(self->wgpu_wait_clock, self->wgpu_wait_handler);
+		self->wgpu_wait_handler = 0;
+		g_clear_object(&self->wgpu_wait_clock);
+	}
 	if (self->wgpu_display != NULL)
 	{
 		self->wgpu_display->kill();
@@ -745,6 +787,7 @@ end_native_overlay(DesmumeDisplay *self, gboolean disable_for_map,
 	{
 		self->wgpu_overlay = FALSE;
 		self->wgpu_overlay_x11 = FALSE;
+		self->wgpu_overlay_ready = FALSE;
 		if (restore_filter)
 		{
 			desmume_emu_set_native_gpu_filter_presenter(FALSE);
@@ -905,6 +948,16 @@ update_native_overlay(DesmumeDisplay *self, int width, int height,
 	self->wgpu_display->setClientSize(width * *scale, height * *scale, *scale);
 	self->wgpu_display->setClientPosition(
 		x11 ? x * *scale : x, x11 ? y * *scale : y);
+	if (wayland && ((x != self->wgpu_overlay_x) || (y != self->wgpu_overlay_y)))
+	{
+		self->wgpu_overlay_x = x;
+		self->wgpu_overlay_y = y;
+#if defined(HAVE_GTK4_WAYLAND) && GTK_CHECK_VERSION(4, 18, 0)
+		gdk_wayland_surface_force_next_commit(surface);
+#endif
+		gtk_widget_queue_draw(widget);
+		gdk_surface_queue_render(surface);
+	}
 #if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
 	if (x11)
 	{
@@ -915,7 +968,7 @@ update_native_overlay(DesmumeDisplay *self, int width, int height,
 	const WGPUPresentLayoutInput input =
 		layout_input(self, width, height);
 	WGPUPresentLayoutCompute(input, metrics);
-	return TRUE;
+	return self->wgpu_overlay_ready;
 }
 
 #if defined(HAVE_GTK4_X11) && defined(HAVE_XSHAPE) && defined(ENABLE_WGPU)
@@ -1553,10 +1606,15 @@ desmume_display_init(DesmumeDisplay *self)
 	self->wgpu_overlay = FALSE;
 	self->wgpu_overlay_x11 = FALSE;
 	self->wgpu_overlay_failed = FALSE;
+	self->wgpu_overlay_ready = FALSE;
+	self->wgpu_wait_clock = NULL;
+	self->wgpu_wait_handler = 0;
 	self->wgpu_backend = 0;
 	self->wgpu_native_display = NULL;
 	self->wgpu_parent_surface = NULL;
 	self->wgpu_parent_window = 0;
+	self->wgpu_overlay_x = 0;
+	self->wgpu_overlay_y = 0;
 	self->layout = DESMUME_LAYOUT_VERTICAL;
 	self->hybrid_scale = -1.0; /* auto, matching GTK3's draw_params */
 	/* GTK3 defaults to CAIRO_FILTER_NEAREST (config default is 3 as well). */
