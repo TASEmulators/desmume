@@ -1154,6 +1154,7 @@
 #define IDM_FEATURE_SEARCH				64011
 #define IDD_FEATURE_SEARCH              64012
 #define IDC_FEATURE_SEARCH_LIST         64013
+#define IDC_FEATURE_SEARCH_EDIT         64014
 
 // Next default values for new objects
 // 

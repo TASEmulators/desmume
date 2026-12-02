@@ -2,6 +2,7 @@
 #include "featureSearch.h"
 #include "resource.h"
 
+#include <cwctype>
 #include <string>
 #include <vector>
 namespace
@@ -20,7 +21,7 @@ namespace
 		{
 			if (label[i] == L'&')
 			{
-				
+
 				if (i + 1 < label.size() && label[i + 1] == L'&')
 					result += label[++i];
 				continue;
@@ -55,24 +56,50 @@ namespace
 				out.push_back({ path, info.wID, (info.fState & MFS_DISABLED) == 0 });
 		}
 	}
+	std::wstring ToLower(std::wstring text)
+	{
+		for (wchar_t& c : text)
+			c = static_cast<wchar_t>(std::towlower(c));
+		return text;
+	}
 
+	void PopulateList(HWND dialog, const std::vector<SearchEntry>& entries)
+	{
+		wchar_t query[256] = {};
+		GetDlgItemTextW(dialog, IDC_FEATURE_SEARCH_EDIT, query, 256);
+		const std::wstring needle = ToLower(query);
+
+		SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_RESETCONTENT, 0, 0);
+
+		for (const SearchEntry& entry : entries)
+		{
+			if (ToLower(entry.path).find(needle) == std::wstring::npos)
+				continue;
+
+			const std::wstring line = entry.enabled ? entry.path : entry.path + L" (unavailable)";
+			SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_ADDSTRING, 0,
+				reinterpret_cast<LPARAM>(line.c_str()));
+		}
+	}
 	INT_PTR CALLBACK SearchDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 	{
 		switch (message)
 		{
 		case WM_INITDIALOG:
-		{
-			const auto& entries = *reinterpret_cast<const std::vector<SearchEntry>*>(lParam);
-			for (const SearchEntry& entry : entries)
-			{
-				const std::wstring line = entry.enabled ? entry.path : entry.path + L" (unavailable)";
-				SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_ADDSTRING, 0,
-					reinterpret_cast<LPARAM>(line.c_str()));
-			}
+			// remember the list's address for later messages
+			SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+			PopulateList(dialog, *reinterpret_cast<const std::vector<SearchEntry>*>(lParam));
 			return TRUE;
-		}
 
 		case WM_COMMAND:
+			if (LOWORD(wParam) == IDC_FEATURE_SEARCH_EDIT && HIWORD(wParam) == EN_CHANGE)
+			{
+				const auto* entries = reinterpret_cast<const std::vector<SearchEntry>*>(
+					GetWindowLongPtrW(dialog, DWLP_USER));
+				if (entries)
+					PopulateList(dialog, *entries);
+				return TRUE;
+			}
 			if (LOWORD(wParam) == IDCANCEL)
 			{
 				EndDialog(dialog, 0);
@@ -83,7 +110,6 @@ namespace
 		return FALSE;
 	}
 }
-
 void ShowFeatureSearch(HINSTANCE instance, HWND owner, HMENU menu)
 {
 	std::vector<SearchEntry> entries;
