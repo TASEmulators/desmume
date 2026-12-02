@@ -1879,6 +1879,7 @@ BEGIN
             MENUITEM "Close All Script Windows",    IDC_CLOSE_LUA_SCRIPTS
         END
     END
+	MENUITEM "&Search",							IDM_FEATURE_SEARCH
     POPUP "&Help"
     BEGIN
         MENUITEM "&Website",                    IDM_WEBSITE

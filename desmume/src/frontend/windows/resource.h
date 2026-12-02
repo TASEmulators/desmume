@@ -1151,6 +1151,7 @@
 #define ID_LABEL_GPU_COLOR_DEPTH        64006
 #define ID_LABEL_TEXTURE_SCALING        64007
 #define ID_LABEL_SHADOW_POLYGONS        64009
+#define IDM_FEATURE_SEARCH				64011
 
 // Next default values for new objects
 // 

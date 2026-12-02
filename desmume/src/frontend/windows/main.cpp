@@ -5270,6 +5270,12 @@ DOKEYDOWN:
 
 				return 0;
 			}
+		case IDM_FEATURE_SEARCH: 
+		{
+			MessageBox(hwnd, "Search is not implemented yet.", "Search", MB_OK);
+
+			return 0;
+		}
 
 #ifndef BETA_VERSION
 		case IDM_SUBMITBUGREPORT:
