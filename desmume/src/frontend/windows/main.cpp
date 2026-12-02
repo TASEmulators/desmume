@@ -5275,8 +5275,10 @@ DOKEYDOWN:
 		{
 			const bool tpaused = execute != 0;
 			if (tpaused) NDS_Pause();
-			ShowFeatureSearch(hAppInst, hwnd, mainMenu);
+			const UINT command = ShowFeatureSearch(hAppInst, hwnd, mainMenu);
 			if (tpaused) NDS_UnPause();
+			if (command != 0)
+				PostMessage(hwnd, WM_COMMAND, command, 0);
 			return 0;
 		}
 

@@ -71,16 +71,42 @@ namespace
 
 		SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_RESETCONTENT, 0, 0);
 
-		for (const SearchEntry& entry : entries)
+		for (size_t i = 0; i < entries.size(); ++i)
 		{
+			const SearchEntry& entry = entries[i];
 			if (ToLower(entry.path).find(needle) == std::wstring::npos)
 				continue;
 
 			const std::wstring line = entry.enabled ? entry.path : entry.path + L" (unavailable)";
-			SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_ADDSTRING, 0,
+			const LRESULT row = SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_ADDSTRING, 0,
 				reinterpret_cast<LPARAM>(line.c_str()));
+			SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_SETITEMDATA, row,
+				static_cast<LPARAM>(i));
 		}
+
+		// select the first match, so you can type and press Enter
+		SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_SETCURSEL, 0, 0);
 	}
+
+	void RunSelection(HWND dialog)
+	{
+		const auto* entries = reinterpret_cast<const std::vector<SearchEntry>*>(
+			GetWindowLongPtrW(dialog, DWLP_USER));
+		const LRESULT row = SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_GETCURSEL, 0, 0);
+		if (!entries || row == LB_ERR)
+			return;
+
+		const LRESULT index = SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_GETITEMDATA, row, 0);
+		const SearchEntry& entry = (*entries)[index];
+
+		if (!entry.enabled)
+		{
+			MessageBeep(MB_ICONWARNING);
+			return;
+		}
+		EndDialog(dialog, entry.commandId);
+	}
+
 	INT_PTR CALLBACK SearchDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 	{
 		switch (message)
@@ -100,6 +126,12 @@ namespace
 					PopulateList(dialog, *entries);
 				return TRUE;
 			}
+			if (LOWORD(wParam) == IDOK ||
+				(LOWORD(wParam) == IDC_FEATURE_SEARCH_LIST && HIWORD(wParam) == LBN_DBLCLK))
+			{
+				RunSelection(dialog);
+				return TRUE;
+			}
 			if (LOWORD(wParam) == IDCANCEL)
 			{
 				EndDialog(dialog, 0);
@@ -110,11 +142,15 @@ namespace
 		return FALSE;
 	}
 }
-void ShowFeatureSearch(HINSTANCE instance, HWND owner, HMENU menu)
+
+UINT ShowFeatureSearch(HINSTANCE instance, HWND owner, HMENU menu)
 {
 	std::vector<SearchEntry> entries;
 	CollectEntries(menu, L"", entries);
 
-	DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_FEATURE_SEARCH), owner,
+	const INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_FEATURE_SEARCH), owner,
 		SearchDialogProc, reinterpret_cast<LPARAM>(&entries));
+
+	// 0 means closed without choosing; -1 means the dialog failed to open
+	return result > 0 ? static_cast<UINT>(result) : 0;
 }

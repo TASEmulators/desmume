@@ -1,4 +1,4 @@
 #pragma once
 #include <windows.h>
 
-void ShowFeatureSearch(HINSTANCE instance, HWND owner, HMENU menu);
+UINT ShowFeatureSearch(HINSTANCE instance, HWND owner, HMENU menu);
