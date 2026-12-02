@@ -1,0 +1,94 @@
+#include <windows.h>
+#include "featureSearch.h"
+#include "resource.h"
+
+#include <string>
+#include <vector>
+namespace
+{
+	struct SearchEntry
+	{
+		std::wstring path;
+		UINT commandId;
+		bool enabled;
+	};
+
+	std::wstring CleanLabel(const std::wstring& label)
+	{
+		std::wstring result;
+		for (size_t i = 0; i < label.size(); ++i)
+		{
+			if (label[i] == L'&')
+			{
+				
+				if (i + 1 < label.size() && label[i + 1] == L'&')
+					result += label[++i];
+				continue;
+			}
+			result += (label[i] == L'\t') ? L' ' : label[i];
+		}
+		return result;
+	}
+	//Recurssively collects menu item paths and adds them to a singular vector. Has to be clickable
+	void CollectEntries(HMENU menu, const std::wstring& prefix, std::vector<SearchEntry>& out)
+	{
+		const int count = GetMenuItemCount(menu);
+		for (int i = 0; i < count; ++i)
+		{
+			wchar_t text[256] = {};
+			MENUITEMINFOW info = {};
+			info.cbSize = sizeof(info);
+			info.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_ID | MIIM_STATE | MIIM_SUBMENU;
+			info.dwTypeData = text;
+			info.cch = 256;
+
+
+			if (!GetMenuItemInfoW(menu, i, TRUE, &info) || (info.fType & MFT_SEPARATOR))
+				continue;
+
+			const std::wstring label = CleanLabel(text);
+			const std::wstring path = prefix.empty() ? label : prefix + L" > " + label;
+
+			if (info.hSubMenu)
+				CollectEntries(info.hSubMenu, path, out);
+			else if (info.wID != IDM_FEATURE_SEARCH)
+				out.push_back({ path, info.wID, (info.fState & MFS_DISABLED) == 0 });
+		}
+	}
+
+	INT_PTR CALLBACK SearchDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
+	{
+		switch (message)
+		{
+		case WM_INITDIALOG:
+		{
+			const auto& entries = *reinterpret_cast<const std::vector<SearchEntry>*>(lParam);
+			for (const SearchEntry& entry : entries)
+			{
+				const std::wstring line = entry.enabled ? entry.path : entry.path + L" (unavailable)";
+				SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_ADDSTRING, 0,
+					reinterpret_cast<LPARAM>(line.c_str()));
+			}
+			return TRUE;
+		}
+
+		case WM_COMMAND:
+			if (LOWORD(wParam) == IDCANCEL)
+			{
+				EndDialog(dialog, 0);
+				return TRUE;
+			}
+			break;
+		}
+		return FALSE;
+	}
+}
+
+void ShowFeatureSearch(HINSTANCE instance, HWND owner, HMENU menu)
+{
+	std::vector<SearchEntry> entries;
+	CollectEntries(menu, L"", entries);
+
+	DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_FEATURE_SEARCH), owner,
+		SearchDialogProc, reinterpret_cast<LPARAM>(&entries));
+}

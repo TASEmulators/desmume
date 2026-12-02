@@ -299,6 +299,7 @@ msgBoxInterface msgBoxWnd = {
 #ifndef PUBLIC_RELEASE
 #define DEVELOPER_MENU_ITEMS
 #endif
+#include <featureSearch.h>
 
 static BOOL OpenCore(const char* filename);
 BOOL Mic_DeInit_Physical();
@@ -5270,10 +5271,12 @@ DOKEYDOWN:
 
 				return 0;
 			}
-		case IDM_FEATURE_SEARCH: 
+		case IDM_FEATURE_SEARCH:
 		{
-			MessageBox(hwnd, "Search is not implemented yet.", "Search", MB_OK);
-
+			const bool tpaused = execute != 0;
+			if (tpaused) NDS_Pause();
+			ShowFeatureSearch(hAppInst, hwnd, mainMenu);
+			if (tpaused) NDS_UnPause();
 			return 0;
 		}
 
