@@ -96,6 +96,7 @@
 #include "pathsettings.h"
 #include "colorctrl.h"
 #include "ginfo.h"
+#include "featureSearch.h"
 #include "IORegView.h"
 #include "palView.h"
 #include "tileView.h"
@@ -299,7 +300,6 @@ msgBoxInterface msgBoxWnd = {
 #ifndef PUBLIC_RELEASE
 #define DEVELOPER_MENU_ITEMS
 #endif
-#include <featureSearch.h>
 
 static BOOL OpenCore(const char* filename);
 BOOL Mic_DeInit_Physical();

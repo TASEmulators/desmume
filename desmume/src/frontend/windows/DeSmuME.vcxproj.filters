@@ -933,7 +933,9 @@
     <ClCompile Include="..\..\addons\slot2_hcv1000.cpp">
       <Filter>addons</Filter>
     </ClCompile>
-    <ClCompile Include="featureSearch.cpp" />
+    <ClCompile Include="featureSearch.cpp">
+      <Filter>frontend\Windows</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\utils\guid.h">
@@ -1632,7 +1634,9 @@
     <ClInclude Include="display.h">
       <Filter>frontend\Windows</Filter>
     </ClInclude>
-    <ClInclude Include="featureSearch.h" />
+    <ClInclude Include="featureSearch.h">
+      <Filter>frontend\Windows</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="bitmap1.bmp">

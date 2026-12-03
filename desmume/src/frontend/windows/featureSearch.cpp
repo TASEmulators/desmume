@@ -1,10 +1,13 @@
 #include <windows.h>
+#include <commctrl.h>
 #include "featureSearch.h"
 #include "resource.h"
 
 #include <cwctype>
+#include <sstream>
 #include <string>
 #include <vector>
+
 namespace
 {
 	struct SearchEntry
@@ -21,7 +24,6 @@ namespace
 		{
 			if (label[i] == L'&')
 			{
-
 				if (i + 1 < label.size() && label[i + 1] == L'&')
 					result += label[++i];
 				continue;
@@ -30,7 +32,8 @@ namespace
 		}
 		return result;
 	}
-	//Recurssively collects menu item paths and adds them to a singular vector. Has to be clickable
+
+	//Recursively collects menu item paths and adds them to a singular vector. Has to be clickable
 	void CollectEntries(HMENU menu, const std::wstring& prefix, std::vector<SearchEntry>& out)
 	{
 		const int count = GetMenuItemCount(menu);
@@ -42,7 +45,6 @@ namespace
 			info.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_ID | MIIM_STATE | MIIM_SUBMENU;
 			info.dwTypeData = text;
 			info.cch = 256;
-
 
 			if (!GetMenuItemInfoW(menu, i, TRUE, &info) || (info.fType & MFT_SEPARATOR))
 				continue;
@@ -56,6 +58,7 @@ namespace
 				out.push_back({ path, info.wID, (info.fState & MFS_DISABLED) == 0 });
 		}
 	}
+
 	std::wstring ToLower(std::wstring text)
 	{
 		for (wchar_t& c : text)
@@ -63,18 +66,31 @@ namespace
 		return text;
 	}
 
+	//true if every word of the query appears somewhere in the path, in any order
+	bool Matches(const std::wstring& path, const std::wstring& query)
+	{
+		const std::wstring haystack = ToLower(path);
+		std::wistringstream words(ToLower(query));
+		std::wstring word;
+		while (words >> word)
+		{
+			if (haystack.find(word) == std::wstring::npos)
+				return false;
+		}
+		return true;
+	}
+
 	void PopulateList(HWND dialog, const std::vector<SearchEntry>& entries)
 	{
 		wchar_t query[256] = {};
 		GetDlgItemTextW(dialog, IDC_FEATURE_SEARCH_EDIT, query, 256);
-		const std::wstring needle = ToLower(query);
 
 		SendDlgItemMessageW(dialog, IDC_FEATURE_SEARCH_LIST, LB_RESETCONTENT, 0, 0);
 
 		for (size_t i = 0; i < entries.size(); ++i)
 		{
 			const SearchEntry& entry = entries[i];
-			if (ToLower(entry.path).find(needle) == std::wstring::npos)
+			if (!Matches(entry.path, query))
 				continue;
 
 			const std::wstring line = entry.enabled ? entry.path : entry.path + L" (unavailable)";
@@ -107,6 +123,21 @@ namespace
 		EndDialog(dialog, entry.commandId);
 	}
 
+	//lets the arrow and page keys move through the results while typing
+	LRESULT CALLBACK SearchEditProc(HWND edit, UINT message, WPARAM wParam, LPARAM lParam,
+		UINT_PTR subclassId, DWORD_PTR)
+	{
+		if (message == WM_KEYDOWN &&
+			(wParam == VK_UP || wParam == VK_DOWN || wParam == VK_PRIOR || wParam == VK_NEXT))
+		{
+			SendDlgItemMessageW(GetParent(edit), IDC_FEATURE_SEARCH_LIST, message, wParam, lParam);
+			return 0;
+		}
+		if (message == WM_NCDESTROY)
+			RemoveWindowSubclass(edit, SearchEditProc, subclassId);
+		return DefSubclassProc(edit, message, wParam, lParam);
+	}
+
 	INT_PTR CALLBACK SearchDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 	{
 		switch (message)
@@ -114,6 +145,7 @@ namespace
 		case WM_INITDIALOG:
 			// remember the list's address for later messages
 			SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+			SetWindowSubclass(GetDlgItem(dialog, IDC_FEATURE_SEARCH_EDIT), SearchEditProc, 0, 0);
 			PopulateList(dialog, *reinterpret_cast<const std::vector<SearchEntry>*>(lParam));
 			return TRUE;
 

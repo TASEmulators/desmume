@@ -91,6 +91,7 @@ SRCS = \
 	ddraw.cpp \
 	disView.cpp \
 	display.cpp \
+	featureSearch.cpp \
 	fsnitroView.cpp \
 	gbaslot_config.cpp \
 	ginfo.cpp \
